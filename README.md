@@ -1,6 +1,6 @@
 # inspector-clusteau
 
-<img src="logo.webp" alt="Cartoon detective in a trench coat and fedora, examining a phylogenetic tree through a magnifying glass" width="170" align="right">
+<img src="docs/logo.webp" width="170" align="right">
 
 *It finds the cluster. Eventually.*
 
@@ -29,6 +29,8 @@ and the NCBI datasets API:
 5. Place the query on the phylogeny, then summarise the relatives' contextual
    data and the resistome differences between them and the query.
 6. Generate a phylogeny figure that captures those comparisons.
+
+![Klebsiella Query Phylogeny](https://raw.githubusercontent.com/maguire-lab/inspector-clusteau/main/docs/phylogeny.png)
 
 ## Installation
 
