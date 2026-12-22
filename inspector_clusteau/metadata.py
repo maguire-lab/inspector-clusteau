@@ -8,6 +8,7 @@ one streaming pass that serves every consumer at once.
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -59,12 +60,34 @@ class ScanResult:
     rows: dict[str, dict[str, str]] = field(default_factory=dict)
     #: Isolates in the whole group that have any AST data.
     ast_isolates: int = 0
+    #: How many isolates in the whole group carry each AMR element, and how
+    #: many isolates were counted. Together these give the group-wide
+    #: prevalence that marks an element as core rather than acquired.
+    gene_isolates: Counter[str] = field(default_factory=Counter)
+    isolates: int = 0
+
+    def core_elements(self, threshold: float) -> set[str]:
+        """Elements carried by at least `threshold` of the whole group.
+
+        Near-universal in an organism group means intrinsic, or near enough:
+        the species' own chromosomal beta-lactamase, efflux pumps and the
+        like. Their presence says nothing about this isolate, so they are
+        noise in a comparison against relatives of the same species.
+        """
+        if not self.isolates or threshold > 1:
+            return set()
+        floor = threshold * self.isolates
+        return {symbol for symbol, n in self.gene_isolates.items()
+                if n >= floor}
 
 
-def scan(path: Path, *, collect: Iterable[str] = ()) -> ScanResult:
+def scan(path: Path, *, collect: Iterable[str] = (),
+         count_genes: bool = False) -> ScanResult:
     """Read the metadata table once, serving every consumer at the same time.
 
-    collect  -- keep the full rows for these target_accs
+    collect      -- keep the full rows for these target_accs
+    count_genes  -- also tally how many isolates in the group carry each
+                    AMR element, for the group-wide prevalence
     """
     wanted = set(collect)
     result = ScanResult()
@@ -79,5 +102,12 @@ def scan(path: Path, *, collect: Iterable[str] = ()) -> ScanResult:
         if not is_null(row.get("AST_phenotypes")):
             result.ast_isolates += 1
 
+        if count_genes:
+            # Keys only: the values are PD's qualifiers, and Counter would
+            # take them for counts.
+            result.gene_isolates.update(
+                parse_genotypes(row.get("AMR_genotypes")).keys())
+
+    result.isolates = total
     log.info("scanned %d isolate records in the PD metadata table", total)
     return result

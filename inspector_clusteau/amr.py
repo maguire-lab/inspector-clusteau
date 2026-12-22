@@ -27,15 +27,27 @@ _COLUMNS: dict[str, tuple[str, ...]] = {
     "pct_coverage": ("% Coverage of reference",
                      "% Coverage of reference sequence"),
     "method": ("Method",),
+    "contig": ("Contig id",),
+    "strand": ("Strand",),
 }
 
 
+
+def _text(row: Mapping[str, str], names: tuple[str, ...]) -> str:
+    return (next((row[n] for n in names if n in row), "") or "").strip()
+
+
+def _coord(row: Mapping[str, str], name: str) -> int:
+    try:
+        return int(_text(row, (name,)))
+    except ValueError:
+        return 0
+
+
 def _element(row: Mapping[str, str]) -> AmrElement:
-    values = {}
-    for field, names in _COLUMNS.items():
-        value = next((row[n] for n in names if n in row), "")
-        values[field] = (value or "").strip()
-    return AmrElement(**values)
+    values = {field: _text(row, names) for field, names in _COLUMNS.items()}
+    return AmrElement(**values, start=_coord(row, "Start"),
+                      stop=_coord(row, "Stop"))
 
 
 def run(query: Path, outdir: Path, *,

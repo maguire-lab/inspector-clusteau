@@ -1,0 +1,336 @@
+"""Mobile-element context: parsing, plasmid rules, association, comparison."""
+
+from __future__ import annotations
+
+import gzip
+
+import pytest
+
+from inspector_clusteau import mge
+from inspector_clusteau.models import (
+    AmrElement,
+    GenomeMge,
+    MgeContext,
+    Recombinase,
+    Replicon,
+)
+
+
+def recombinase(contig="c1", start=1000, stop=2000, *, subfamily="ser_ce",
+                mge_class="Conjugative_element", score=200.0):
+    return Recombinase(protein=f"{contig}_1", contig=contig, start=start,
+                       stop=stop, model="c2_n1ser", subfamily=subfamily,
+                       mge_class=mge_class, score=score)
+
+
+def element(symbol="blaKPC-2", contig="c1", start=5000, stop=6000):
+    return AmrElement(symbol=symbol, contig=contig, start=start, stop=stop)
+
+
+class TestProdigalDeflines:
+    def test_coordinates_and_contig_come_off_the_defline(self, tmp_path):
+        faa = tmp_path / "p.faa"
+        faa.write_text(
+            ">NC_1.1_7 # 341 # 1180 # 1 # ID=1_7;partial=00\nMKV\n"
+            ">NC_1.1_8 # 1200 # 1400 # -1 # ID=1_8;partial=00\nMKV\n")
+        found = mge._proteins(faa)
+        assert found["NC_1.1_7"] == ("NC_1.1", 341, 1180)
+        assert found["NC_1.1_8"] == ("NC_1.1", 1200, 1400)
+
+    def test_contig_with_underscores_keeps_its_name(self, tmp_path):
+        faa = tmp_path / "p.faa"
+        faa.write_text(">contig_name_2 # 1 # 90 # 1 # ID=1_2\nM\n")
+        assert mge._proteins(faa)["contig_name_2"][0] == "contig_name"
+
+
+class TestContigs:
+    def test_reads_lengths_from_plain_and_gzipped_fasta(self, tmp_path):
+        text = ">c1 some description\nACGTACGTAC\nACGT\n>c2 other\nAC\n"
+        plain = tmp_path / "a.fna"
+        plain.write_text(text)
+        gz = tmp_path / "b.fna.gz"
+        with gzip.open(gz, "wt") as handle:
+            handle.write(text)
+        for path in (plain, gz):
+            found = mge._contigs(path)
+            assert found["c1"][0] == 14
+            assert found["c2"][0] == 2
+            assert found["c1"][1].startswith("c1 some description")
+
+
+class TestReplicons:
+    def test_defline_naming_a_plasmid_is_taken_as_fact(self, tmp_path):
+        f = tmp_path / "a.fna"
+        f.write_text(">p1 Klebsiella plasmid pKPHS1, complete sequence\nAC\n")
+        found = mge.replicons(f, [])
+        assert found["p1"].kind == "plasmid"
+        assert found["p1"].basis == "defline"
+
+    def test_complete_chromosome_is_recognised(self, tmp_path):
+        f = tmp_path / "a.fna"
+        f.write_text(">c1 Klebsiella chromosome, complete genome\nAC\n")
+        assert mge.replicons(f, [])["c1"].kind == "chromosome"
+
+    def test_short_contig_with_a_relaxase_is_plasmid_like(self, tmp_path):
+        f = tmp_path / "a.fna"
+        f.write_text(">c1 contig, whole genome shotgun sequence\n" + "A" * 500 + "\n")
+        found = mge.replicons(f, [recombinase(contig="c1", subfamily="huh_y2")])
+        assert found["c1"].kind == "plasmid-like"
+        assert found["c1"].basis == "mobility gene"
+
+    def test_a_transposase_alone_does_not_make_a_plasmid(self, tmp_path):
+        f = tmp_path / "a.fna"
+        f.write_text(">c1 contig\n" + "A" * 500 + "\n")
+        found = mge.replicons(f, [recombinase(contig="c1", subfamily="ser_tn")])
+        assert found["c1"].kind == "unplaced"
+
+    def test_a_chromosome_sized_contig_is_never_plasmid_like(self, tmp_path):
+        f = tmp_path / "a.fna"
+        f.write_text(">c1 contig\n" + "A" * (mge.MAX_PLASMID_BP + 10) + "\n")
+        found = mge.replicons(f, [recombinase(contig="c1", subfamily="huh_y2")])
+        assert found["c1"].kind == "chromosome"
+        assert found["c1"].basis == "length"
+
+    def test_length_beats_a_defline_that_never_says_chromosome(self, tmp_path):
+        # Real chromosomes are worded "complete sequence" as often as
+        # "complete genome"; length is what settles it.
+        f = tmp_path / "a.fna"
+        f.write_text(">c1 Klebsiella pneumoniae MGH 78578, complete sequence\n"
+                     + "A" * (mge.MAX_PLASMID_BP + 10) + "\n")
+        assert mge.replicons(f, [])["c1"].kind == "chromosome"
+
+
+def genome(recombinases=(), kind="plasmid", name="c1"):
+    return GenomeMge(accession="G1",
+                     replicons={name: Replicon(name, 5000, kind, "defline")},
+                     recombinases=tuple(recombinases))
+
+
+class TestContexts:
+    def test_nearest_recombinase_within_the_window_wins(self):
+        g = genome([recombinase(start=100, stop=900),
+                    recombinase(start=6500, stop=7000, subfamily="ser_tn",
+                                mge_class="IS_Tn")])
+        [ctx] = mge.contexts(g, [element(start=5000, stop=6000)])
+        assert ctx.mge_class == "IS_Tn"
+        assert ctx.distance == 500
+
+    def test_a_recombinase_beyond_the_window_is_not_context(self):
+        g = genome([recombinase(start=90_000, stop=91_000)])
+        [ctx] = mge.contexts(g, [element()], window=10_000)
+        assert ctx.mge_class == "none"
+        assert ctx.distance == -1
+
+    def test_overlapping_recombinase_is_distance_zero(self):
+        g = genome([recombinase(start=5500, stop=5600)])
+        [ctx] = mge.contexts(g, [element(start=5000, stop=6000)])
+        assert ctx.distance == 0
+
+    def test_a_recombinase_on_another_contig_is_ignored(self):
+        g = genome([recombinase(contig="other", start=5100, stop=5200)])
+        [ctx] = mge.contexts(g, [element(contig="c1")])
+        assert ctx.mge_class == "none"
+
+    def test_replicon_is_carried_through(self):
+        [ctx] = mge.contexts(genome(kind="plasmid"), [element()])
+        assert ctx.replicon == "plasmid"
+        assert ctx.label == "plasmid/none"
+
+    def test_a_gene_on_an_unknown_contig_is_unplaced(self):
+        [ctx] = mge.contexts(genome(), [element(contig="missing")])
+        assert ctx.replicon == "unplaced"
+
+
+class TestPerSymbol:
+    def test_the_most_mobile_copy_speaks_for_the_genome(self):
+        chromosomal = MgeContext("G", "tet(A)", "c1", "chromosome", "none", "", -1)
+        plasmid = MgeContext("G", "tet(A)", "p1", "plasmid", "IS_Tn", "ser_tn", 40)
+        assert mge.per_symbol([chromosomal, plasmid])["tet(A)"] is plasmid
+        assert mge.per_symbol([plasmid, chromosomal])["tet(A)"] is plasmid
+
+    def test_closer_wins_when_the_replicon_matches(self):
+        far = MgeContext("G", "x", "p1", "plasmid", "IS_Tn", "ser_tn", 9000)
+        near = MgeContext("G", "x", "p1", "plasmid", "IS_Tn", "ser_tn", 10)
+        assert mge.per_symbol([far, near])["x"] is near
+
+
+def context(symbol, replicon, mge_class, genome_name="G"):
+    return MgeContext(genome_name, symbol, "c", replicon, mge_class, "", 100)
+
+
+class TestCompare:
+    def test_same_context_is_not_flagged(self):
+        q = {"tet(A)": context("tet(A)", "plasmid", "IS_Tn")}
+        rels = {f"R{i}": {"tet(A)": context("tet(A)", "plasmid", "IS_Tn")}
+                for i in range(3)}
+        [d] = mge.compare(q, rels)
+        assert d.verdict == "same"
+        assert d.relatives_with_gene == 3
+
+    def test_moving_onto_a_plasmid_is_flagged(self):
+        q = {"blaKPC-2": context("blaKPC-2", "plasmid", "Conjugative_element")}
+        rels = {f"R{i}": {"blaKPC-2": context("blaKPC-2", "chromosome", "none")}
+                for i in range(4)}
+        [d] = mge.compare(q, rels)
+        assert d.verdict == "different"
+        assert "plasmid" in d.note
+        assert d.relative_contexts == "chromosome/none x4"
+
+    def test_losing_a_plasmid_context_is_flagged(self):
+        q = {"x": context("x", "chromosome", "none")}
+        rels = {"R1": {"x": context("x", "plasmid", "IS_Tn")}}
+        [d] = mge.compare(q, rels)
+        assert d.verdict == "different"
+        assert "off a plasmid" in d.note
+
+    def test_the_modal_relative_context_is_the_comparator(self):
+        q = {"x": context("x", "plasmid", "IS_Tn")}
+        rels = {"R1": {"x": context("x", "plasmid", "IS_Tn")},
+                "R2": {"x": context("x", "plasmid", "IS_Tn")},
+                "R3": {"x": context("x", "chromosome", "none")}}
+        [d] = mge.compare(q, rels)
+        assert d.verdict == "same"
+        assert d.relative_contexts.startswith("plasmid/IS_Tn x2")
+
+    def test_draft_relatives_do_not_fake_a_move_for_chromosomal_genes(self):
+        # A complete query calls its chromosome "chromosome"; a draft
+        # relative can only say "unplaced". Both mean not-on-a-plasmid, so
+        # an intrinsic gene like fosA must not be flagged as having moved.
+        q = {"fosA": context("fosA", "chromosome", "none")}
+        rels = {f"R{i}": {"fosA": context("fosA", "unplaced", "none")}
+                for i in range(3)}
+        [d] = mge.compare(q, rels)
+        assert d.verdict == "same"
+
+    def test_plasmid_like_counts_as_a_plasmid(self):
+        q = {"x": context("x", "plasmid-like", "IS_Tn")}
+        rels = {"R1": {"x": context("x", "plasmid", "IS_Tn")}}
+        assert mge.compare(q, rels)[0].verdict == "same"
+
+    def test_a_gene_no_relative_carries_cannot_be_compared(self):
+        q = {"newgene": context("newgene", "plasmid", "IS_Tn")}
+        [d] = mge.compare(q, {"R1": {"other": context("other", "chromosome",
+                                                      "none")}})
+        assert d.verdict == "query only"
+        assert d.relatives_with_gene == 0
+        assert d.relatives_compared == 1
+
+    def test_no_query_genes_gives_no_rows(self):
+        assert mge.compare({}, {"R1": {}}) == []
+
+
+class TestProfiles:
+    def test_a_download_that_fails_its_checksum_is_refused(self, tmp_path,
+                                                           monkeypatch):
+        def fake_download(session, url, dest):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"not the proMGE archive")
+            return dest
+
+        monkeypatch.setattr(mge, "download", fake_download)
+        with pytest.raises(mge.ExternalToolError, match="published MD5"):
+            mge.profiles(object(), tmp_path)
+        assert not (tmp_path / "promge" / "hmms.tgz").exists()
+
+    def test_cutoffs_are_read_from_the_cached_profiles(self, tmp_path):
+        home = tmp_path / "promge"
+        home.mkdir()
+        (home / "promge.hmm").write_text(
+            "HMMER3/f\nNAME  huh_y2\nLENG  386\nGA    50.42 50.42\n//\n"
+            "HMMER3/f\nNAME  c2_n1ser\nLENG  189\nGA    106.90 106.90\n//\n")
+        prof = mge.profiles(object(), tmp_path)
+        assert prof.cutoffs == {"huh_y2": 50.42, "c2_n1ser": 106.90}
+
+
+class TestSubfamilyMap:
+    def test_every_profile_proMGE_ships_is_mapped(self):
+        assert set(mge.SUBFAMILIES) == {
+            "huh_y1", "huh_y2", "c1_n1ser", "c2_n1ser", "c3_n1ser",
+            "Casposons"}
+
+    def test_relaxases_and_conjugative_recombinases_mark_plasmids(self):
+        assert set(mge._PLASMID_MARKERS) == {"huh_y1", "huh_y2", "ser_ce"}
+
+
+def hit(contig, subfamily, start=100):
+    return Recombinase(protein=f"{contig}_1", contig=contig, start=start,
+                       stop=start + 500, model="m", subfamily=subfamily,
+                       mge_class="IS_Tn", score=99.0)
+
+
+class TestNovelSubfamilies:
+    def test_a_subfamily_no_relative_has_is_novel(self):
+        q = GenomeMge("query", {}, (hit("c1", "ser_ce"), hit("c2", "huh_y2")))
+        r = GenomeMge("R1", {}, (hit("x", "huh_y2"),))
+        assert mge.novel_subfamilies(q, [r]) == {"ser_ce"}
+
+    def test_nothing_is_novel_when_relatives_share_everything(self):
+        q = GenomeMge("query", {}, (hit("c1", "ser_ce"),))
+        r = GenomeMge("R1", {}, (hit("x", "ser_ce"),))
+        assert mge.novel_subfamilies(q, [r]) == set()
+
+    def test_with_no_relatives_everything_is_novel(self):
+        q = GenomeMge("query", {}, (hit("c1", "ser_ce"),))
+        assert mge.novel_subfamilies(q, []) == {"ser_ce"}
+
+
+class TestContigsOfInterest:
+    def test_gained_genes_and_novel_recombinases_stay_apart(self):
+        q = GenomeMge("query", {}, (hit("c2", "ser_ce"), hit("c3", "huh_y1")))
+        contexts = {"blaKPC-2": MgeContext("query", "blaKPC-2", "c1",
+                                           "plasmid", "none", "", -1)}
+        gained, novel = mge.contigs_of_interest(
+            q, ["blaKPC-2"], contexts, {"ser_ce"})
+        assert gained == {"c1": ["blaKPC-2"]}
+        assert novel == {"c2": ["ser_ce"]}
+
+    def test_a_gained_gene_with_no_context_is_skipped(self):
+        q = GenomeMge("query", {}, ())
+        gained, _ = mge.contigs_of_interest(q, ["ghost"], {}, set())
+        assert gained == {}
+
+    def test_several_gained_genes_on_one_contig_are_grouped(self):
+        contexts = {s: MgeContext("query", s, "c1", "plasmid", "none", "", -1)
+                    for s in ("sul1", "aadA2")}
+        gained, _ = mge.contigs_of_interest(
+            GenomeMge("query", {}, ()), ["sul1", "aadA2"], contexts, set())
+        assert gained == {"c1": ["aadA2", "sul1"]}
+
+
+class TestWriteContigs:
+    def test_only_the_named_contigs_are_written_with_their_reason(self,
+                                                                  tmp_path):
+        fasta = tmp_path / "q.fna"
+        fasta.write_text(">c1 desc\nAAAA\n>c2 desc\nCCCC\n>c3\nGGGG\n")
+        dest = tmp_path / "out.fna"
+        n = mge.write_contigs(fasta, {"c1": ["blaKPC-2"], "c3": ["sul1"]},
+                              dest, "gained_amr")
+        assert n == 2
+        text = dest.read_text()
+        assert ">c1 gained_amr=blaKPC-2" in text
+        assert ">c3 gained_amr=sul1" in text
+        assert "c2" not in text
+        assert "CCCC" not in text
+        assert "AAAA" in text and "GGGG" in text
+
+    def test_nothing_wanted_writes_no_file_at_all(self, tmp_path):
+        fasta = tmp_path / "q.fna"
+        fasta.write_text(">c1\nAAAA\n")
+        dest = tmp_path / "out.fna"
+        assert mge.write_contigs(fasta, {}, dest, "x") == 0
+        assert not dest.exists()
+
+    def test_gzipped_assemblies_are_read(self, tmp_path):
+        fasta = tmp_path / "q.fna.gz"
+        with gzip.open(fasta, "wt") as handle:
+            handle.write(">c1 d\nAAAA\n>c2\nCCCC\n")
+        dest = tmp_path / "out.fna"
+        assert mge.write_contigs(fasta, {"c2": ["x"]}, dest, "r") == 1
+        assert "CCCC" in dest.read_text()
+
+    def test_multi_line_sequence_is_kept_whole(self, tmp_path):
+        fasta = tmp_path / "q.fna"
+        fasta.write_text(">c1\nAAAA\nTTTT\n>c2\nGGGG\n")
+        dest = tmp_path / "out.fna"
+        mge.write_contigs(fasta, {"c1": ["x"]}, dest, "r")
+        assert dest.read_text() == ">c1 r=x\nAAAA\nTTTT\n"

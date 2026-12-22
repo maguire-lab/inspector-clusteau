@@ -36,6 +36,9 @@ Several queries can share one run (`--query a.fna b.fna`, or
 `--query-list`). Step 1 is done once for the whole batch; the rest
 runs per genome, each into its own results directory.
 
+Given clinical/public health targeted use, by default AMR genes present in ~95% of the organism group are not shown and losses based on low quality genomes are reported as inconclusive.
+If you want to return all information the `--show-all` option will provide this in detail.
+
 ![Klebsiella Query Phylogeny](https://raw.githubusercontent.com/maguire-lab/inspector-clusteau/main/docs/phylogeny.png)
 
 ## Installation
@@ -131,6 +134,23 @@ required unless you are using `--list-groups`.
 | `--skani-preset fast\|medium\|slow` | skani sensitivity; use `medium` or `slow` for fragmented assemblies (default: skani's own setting) |
 | `--exclude ACC[,ACC]` | comma-separated assembly accessions to drop, e.g. the query's own |
 
+**Mobile elements**
+
+| Option | Effect |
+|---|---|
+| `--mge` | annotate mobile-element context with the proMGE recombinase HMMs and flag query AMR genes whose context differs from the relatives'. Off by default: it adds a Prodigal, HMMER and AMRFinderPlus run per relative |
+| `--mge-window BP` | how far from an AMR gene a recombinase still counts as its context (default 10000) |
+| `--mge-relatives N` | how many of the top relatives to annotate (default 10) |
+
+**Confidence**
+
+| Option | Effect |
+|---|---|
+| `--show-all` | keep everything: elements carried by nearly every isolate of the organism group, and findings that rest on an absence in a fragmented assembly. By default the first are hidden and the second marked inconclusive |
+| `--core-threshold F` | elements carried by at least this fraction of the organism group's isolates are intrinsic, and are hidden unless `--show-all` (default 0.95) |
+| `--min-n50 BP` | assemblies below this contig N50 cannot support an argument from absence (default 25000) |
+| `--max-contigs N` | nor can assemblies above this many contigs (default 500) |
+
 **External tools**
 
 | Option | Effect |
@@ -164,6 +184,9 @@ amr_comparison.tsv      per-element verdict (shared_all, shared_some,
                         query_unique, relative_only) with class annotation
 ast_comparison.tsv      measured phenotype per antibiotic, relatives against
                         their clusters; only when PD has AST for them
+mge_comparison.tsv      --mge only: per query AMR gene, its mobile-element
+                        context against the relatives', and whether it
+                        differs
 phylogeny.png           SNP tree of the relatives with the query grafted in,
                         annotated with the resistome; tips show year,
                         location and whichever of epi_type /
@@ -173,6 +196,17 @@ phylogeny.png           SNP tree of the relatives with the query grafted in,
 amr/
   amr_matrix.tsv        element x genome presence/absence (0/1)
   query_amrfinder.tsv   raw AMRFinderPlus output for the query
+  core_elements.tsv     elements hidden as intrinsic, with their
+                        group-wide prevalence
+mge/                    --mge only
+  amr_mge_context.tsv   per genome, each AMR gene's replicon, nearest
+                        recombinase and distance to it
+  recombinases.tsv      every proMGE recombinase hit, with its score
+  replicons.tsv         contigs called plasmid, plasmid-like or chromosome
+contigs/                --mge only; written only when there is something
+  gained_amr.fna        query contigs carrying an AMR gene no relative has
+  new_recombinase.fna   query contigs carrying a recombinase subfamily no
+                        relative has
 phylogeny/
   phylogeny.svg         the figure as vector, for editing
   phylogeny.nwk         the pruned tree in Newick, for iTOL / ggtree / FigTree
@@ -216,24 +250,24 @@ a single table.
 | `AMR/*.amr.metadata.tsv` | isolate metadata + AMR genotypes + AST phenotypes | 130 MB–900 MB by group |
 | NCBI datasets CLI | the candidate assembly FASTAs | ~2 MB each |
 | `SNP_trees/PDS*.tar.gz` | newick tree + VCF for the best-matching cluster | kB to 100s of MB |
+| [proMGE](https://promge.embl.de) `hmms.tgz` | recombinase profile HMMs, for `--mge` | 226 kB |
 
 Everything is cached under `--cache`, so the large download happens once per organism group and later runs reuse it.
 
+### Mobile-element context (`--mge`)
+
+To quickly try to flag any changes in AMR gene's associations with MGE (for follow-up detailed analysis). 
+We implement an optional and relatively crude MGE analysis.
+This annotates query and relative genomes using the proMGE recombinase HMM hits and flags any AMR gene within
+10kbp (default) of that recombinase. This analysis does also require running AMRFinderPlus on relatives as the exact coordinates are required (although these could be recovered from MicroBIG-EE). 
+
 ## Caveats
 
-- ANI saturates within an outbreak cluster. Because skani reports ANI to 2
+- ANI saturates within an outbreak cluster. As skani reports ANI to 2
   d.p., a genome already deposited in PD is *indistinguishable from its
-  near-identical relatives*. The report flags this rather than guessing; use
-  the cluster SNP distances (`PDS*.tar.gz`, or the `minsame`/`mindiff` columns)
-  to separate them, and `--exclude` to drop the query itself.
-- Comparisons are against the **candidate set actually screened**, which the
-  report quantifies — not against all of Pathogen Detection.
-- The query is not phylogenetically placed. It is grafted onto the tree beside
-  its closest relative by ANI, which is a convenience for reading the figure,
-  not an inference. Treat its position as approximate.
-- PD's AMR genotypes came from the AMRFinderPlus version and database recorded
-  in `amrfinder_version` / `refgene_db_version`. If those differ from your
-  local database, some differences are version artefacts rather than biology.
-  Both are reported in `relatives.tsv`.
-- AST methods, breakpoints and panels vary by submitter and year. The R/I/S
-  counts pool everything PD records; they are not a harmonised analysis.
+  near-identical relatives*. You can use `--exclude` to drop the query itself if its already in NCBI Pathogen Detection (although then you could also just look at the built-in summaries!).
+- Comparisons are against the **representative candidate set actually screened** so is not exhaustively checking all genomes in NCBI Pathogen Detection.
+- The query is not phylogenetically placed on the SNP tree. It is grafted onto the tree beside its closest relative by ANI. Treat its position as approximate and do a dedicated phylogenomic analysis to confirm.
+- PD's AMR genotypes came from the AMRFinderPlus version and database recorded in `amrfinder_version` / `refgene_db_version`. If those differ from your
+  local database there may be small differences (although if `--mge` is run then the same versions will be used for everything).
+- Contextual data (and especially AST) are highly incomplete and varied in quality.

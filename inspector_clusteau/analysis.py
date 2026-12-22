@@ -128,6 +128,13 @@ class ElementVerdict:
     in_query: bool
     n_relatives_with: int
     n_relatives: int
+    #: Why a gain or loss here may be an assembly artefact; empty if not.
+    caveat: str = ""
+
+    @property
+    def confident(self) -> bool:
+        """A gain or loss rests on an absence; sharing does not."""
+        return not self.caveat or self.verdict in ("shared_all", "shared_some")
 
     @property
     def verdict(self) -> str:
@@ -154,11 +161,37 @@ def jaccard(left: set[str], right: set[str]) -> float:
 
 def verdicts(query_symbols: set[str],
              relative_elements: Mapping[str, Mapping[str, str]],
-             n_relatives: int) -> list[ElementVerdict]:
-    """A verdict per element across the query and the relatives, sorted."""
+             n_relatives: int,
+             fragmented: Mapping[str, str] | None = None,
+             query_caveat: str = "") -> list[ElementVerdict]:
+    """A verdict per element across the query and the relatives, sorted.
+
+    `fragmented` maps a relative to why its assembly is too fragmented to
+    argue from absence; `query_caveat` says the same of the query. A gene
+    called unique to the query, or absent from it, is then recorded with
+    that caveat, because the gene may simply be missing from an assembly.
+    """
+    fragmented = fragmented or {}
     symbols = set(query_symbols)
     for elements in relative_elements.values():
         symbols |= set(elements)
+
+    missing_relatives = sorted({r for g, e in relative_elements.items()
+                                for r in [fragmented.get(g, "")] if r})
+    worst = missing_relatives[0] if missing_relatives else ""
+
+    def caveat_for(symbol: str) -> str:
+        if symbol in query_symbols:
+            # A gain is only doubtful if a relative could have lost it to
+            # assembly: list the fragmented relatives that lack it.
+            lacking = [fragmented.get(g, "") for g, e in
+                       relative_elements.items() if symbol not in e]
+            reasons = sorted({r for r in lacking if r})
+            return (f"{len(reasons)} fragmented relative(s) lack it, "
+                    f"e.g. {reasons[0]}") if reasons else ""
+        return query_caveat or (f"fragmented relatives, e.g. {worst}"
+                                if worst else "")
+
     result = [
         ElementVerdict(
             symbol=symbol,
@@ -166,6 +199,7 @@ def verdicts(query_symbols: set[str],
             n_relatives_with=sum(1 for e in relative_elements.values()
                                  if symbol in e),
             n_relatives=n_relatives,
+            caveat=caveat_for(symbol),
         )
         for symbol in sorted(symbols)
     ]

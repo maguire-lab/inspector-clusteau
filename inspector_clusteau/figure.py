@@ -70,6 +70,11 @@ _GAINED = _CB_PURPLE      # relative carries it, the query does not
 #: Not a palette hue: an empty cell is background, so it must recede.
 _ABSENT = "#EAEAEA"
 
+#: Mobile-element overlay: one dot in the middle of the cell. White, since
+#: it only ever lands on a cell already coloured by a palette hue.
+_DOT = "white"
+_DOT_SIZE = 11
+
 # Cell states, in the order the colormap indexes them.
 _ABSENT_I, _SHARED_I, _GAINED_I, _QUERY_I = range(4)
 _CMAP = ListedColormap([_ABSENT, _SHARED, _GAINED, _QUERY])
@@ -103,17 +108,44 @@ def _cell_state(symbol: str, ann: TipAnnotation,
 def render(tree: Tree, annotations: Mapping[str, TipAnnotation],
            columns: Sequence[str], verdicts: Mapping[str, str],
            path: Path, *, title: str, png: Path | None = None,
-           scale_unit: str = "SNPs") -> Path:
-    """Write the figure. `columns` is the element order, left to right."""
+           scale_unit: str = "SNPs",
+           mobile: Mapping[str, set[str]] | None = None,
+           mobile_window: int = 0) -> Path:
+    """Write the figure. `columns` is the element order, left to right.
+
+    `mobile` maps a tip name to the elements that sit within the window of a
+    recombinase in that genome; those cells are boxed. A tip missing from it
+    was not annotated, which is said on the figure rather than left to look
+    like an absence.
+    """
     with plt.rc_context(_STYLE):
         return _render(tree, annotations, columns, verdicts, path,
-                       title=title, png=png, scale_unit=scale_unit)
+                       title=title, png=png, scale_unit=scale_unit,
+                       mobile=mobile, mobile_window=mobile_window)
+
+
+def _mobile_legend(mobile: Mapping[str, set[str]] | None,
+                   window: int,
+                   unannotated: Sequence[str]) -> list[Patch | Line2D]:
+    """Legend entries for the mobile-element overlay, if there is one."""
+    if not mobile:
+        return []
+    label = (f"recombinase within {window // 1000:,} kb"
+             if window else "recombinase nearby")
+    entries: list[Patch | Line2D] = [
+        Line2D([0], [0], marker="o", color="none",
+               markerfacecolor="#555555", markersize=4, label=label)]
+    if unannotated:
+        entries.append(Patch(facecolor="none", edgecolor="none",
+                             label="*  not annotated for MGEs"))
+    return entries
 
 
 def _render(tree: Tree, annotations: Mapping[str, TipAnnotation],
             columns: Sequence[str], verdicts: Mapping[str, str],
             path: Path, *, title: str, png: Path | None,
-            scale_unit: str) -> Path:
+            scale_unit: str, mobile: Mapping[str, set[str]] | None,
+            mobile_window: int) -> Path:
     order = [t.name for t in tree.get_terminals()]
     n_rows, n_cols = len(order), len(columns)
     query_elements = next(
@@ -187,7 +219,11 @@ def _render(tree: Tree, annotations: Mapping[str, TipAnnotation],
             label.set_color(_GAINED)
     ax_grid.xaxis.set_ticks_position("top")
     ax_grid.set_yticks(range(1, n_rows + 1))
-    ax_grid.set_yticklabels([annotations[name].text for name in order],
+    unannotated = ([name for name in order if name not in mobile]
+                   if mobile else [])
+    tip_text = [annotations[name].text + (" *" if name in unannotated else "")
+                for name in order]
+    ax_grid.set_yticklabels(tip_text,
                             fontsize=7.5, family="monospace", ha="right",
                             linespacing=1.45)
     ax_grid.yaxis.set_ticks_position("left")
@@ -203,6 +239,17 @@ def _render(tree: Tree, annotations: Mapping[str, TipAnnotation],
     ax_grid.set_yticks([y + 0.5 for y in range(n_rows + 1)], minor=True)
     ax_grid.grid(which="minor", color="white", linewidth=1.4)
 
+    if mobile:
+        dots = [(col, row)
+                for row, name in enumerate(order, start=1)
+                for col, symbol in enumerate(columns)
+                if symbol in mobile.get(name, set())
+                and symbol in annotations[name].elements]
+        if dots:
+            xs, ys = zip(*dots, strict=True)
+            ax_grid.scatter(xs, ys, s=_DOT_SIZE, c=_DOT, linewidths=0.0,
+                            zorder=4)
+
     fig.suptitle(title, x=0.03, y=1 - 0.28 / fig_h, ha="left",
                  fontsize=11, fontweight="bold")
     legend_x = (0.25 + tree_in + label_in + grid_in + 0.18) / fig_w
@@ -213,7 +260,9 @@ def _render(tree: Tree, annotations: Mapping[str, TipAnnotation],
         Patch(facecolor=_ABSENT, label="absent"),
         Line2D([0], [0], marker="o", color=_QUERY, linestyle="",
                label="query, placed by ANI"),
-    ], loc="upper left", bbox_to_anchor=(legend_x, 1 - head_in / fig_h),
+        *_mobile_legend(mobile, mobile_window, unannotated),
+    ],
+        loc="upper left", bbox_to_anchor=(legend_x, 1 - head_in / fig_h),
         frameon=False, fontsize=7.5, handlelength=1.2)
 
     png = png or path.with_suffix(".png")

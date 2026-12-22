@@ -78,6 +78,68 @@ class AmrElement:
     pct_identity: str = ""
     pct_coverage: str = ""
     method: str = ""
+    #: Where AMRFinderPlus found it. Present for nucleotide input, which is
+    #: what this tool always gives it, and needed to place a gene against the
+    #: mobile elements on the same contig.
+    contig: str = ""
+    start: int = 0
+    stop: int = 0
+    strand: str = ""
+
+
+@dataclass(frozen=True)
+class Recombinase:
+    """One proMGE recombinase profile hit on a called protein."""
+
+    protein: str
+    contig: str
+    start: int
+    stop: int
+    model: str
+    subfamily: str
+    mge_class: str
+    score: float
+
+
+@dataclass(frozen=True)
+class Replicon:
+    """One contig, with whatever can be said about it being a plasmid."""
+
+    name: str
+    length: int
+    kind: str
+    #: What the call rests on: "defline", "mobility gene" or "".
+    basis: str = ""
+
+
+@dataclass(frozen=True)
+class GenomeMge:
+    """Recombinase and replicon annotation of one assembly."""
+
+    accession: str
+    replicons: Mapping[str, Replicon]
+    recombinases: tuple[Recombinase, ...]
+
+
+@dataclass(frozen=True)
+class MgeContext:
+    """What sits next to one AMR gene in one genome."""
+
+    genome: str
+    symbol: str
+    contig: str
+    replicon: str
+    mge_class: str
+    subfamily: str
+    distance: int
+    #: No recombinase was found, but the gene lies close enough to a contig
+    #: end that one could sit just past the break. Makes "none" unreliable.
+    near_edge: bool = False
+
+    @property
+    def label(self) -> str:
+        """The context as one comparable string."""
+        return f"{self.replicon}/{self.mge_class}"
 
 
 @dataclass(frozen=True)

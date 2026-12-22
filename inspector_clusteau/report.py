@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from inspector_clusteau import mge
 from inspector_clusteau.analysis import (
     ElementVerdict,
     indistinguishable,
@@ -17,7 +18,13 @@ from inspector_clusteau.analysis import (
     verdicts,
 )
 from inspector_clusteau.constants import META_FIELDS, SUMMARY_FIELDS
-from inspector_clusteau.models import AmrElement, Coverage, Relative
+from inspector_clusteau.models import (
+    AmrElement,
+    Coverage,
+    GenomeMge,
+    MgeContext,
+    Relative,
+)
 from inspector_clusteau.tsv import is_null, write_tsv
 
 log = logging.getLogger(__name__)
@@ -29,6 +36,8 @@ AST_FIELDS = ("antibiotic", "relatives_tested", "relatives_R", "relatives_I",
 
 #: Subdirectories for everything that is not a headline output.
 AMR_DIR = "amr"
+MGE_DIR = "mge"
+CONTIG_DIR = "contigs"
 PHYLO_DIR = "phylogeny"
 
 
@@ -54,6 +63,24 @@ class Results:
     ast_isolates: int = 0
     tree: Path | None = None
     figure: Path | None = None
+    #: Mobile-element context, empty unless --mge ran.
+    mge_diffs: Sequence[mge.ContextDiff] = ()
+    mge_contexts: Mapping[str, Mapping[str, MgeContext]] = field(
+        default_factory=dict)
+    mge_genomes: Mapping[str, GenomeMge] = field(default_factory=dict)
+    mge_window: int = 0
+    #: Relative target accession -> why its assembly cannot support an
+    #: argument from absence. Empty string for one that can.
+    fragmented: Mapping[str, str] = field(default_factory=dict)
+    query_caveat: str = ""
+    show_all: bool = False
+    #: Where the results went, so the file list can name what was written.
+    outdir: Path = Path()
+    #: Elements hidden as intrinsic, and how many isolates of the group
+    #: carry each. Empty under --show-all.
+    core_elements: Mapping[str, int] = field(default_factory=dict)
+    core_threshold: float = 0.0
+    group_isolates: int = 0
 
     @property
     def query_symbols(self) -> set[str]:
@@ -180,10 +207,13 @@ def write_tables(r: Results, outdir: Path,
     # One AMR comparison, carrying the annotation the qualifier matrix used
     # to hold, so it stands alone without the matrix beside it.
     write_tsv(outdir / "amr_comparison.tsv",
-              ("element_symbol", "verdict", "in_query", "n_relatives_with",
-               "n_relatives", "pct_relatives", "type", "subtype", "class",
-               "subclass"),
+              ("element_symbol", "verdict", "confidence", "caveat",
+               "in_query", "n_relatives_with", "n_relatives",
+               "pct_relatives", "type", "subtype", "class", "subclass"),
               [{"element_symbol": v.symbol, "verdict": v.verdict,
+                "confidence": ("firm" if v.confident or r.show_all
+                               else "inconclusive"),
+                "caveat": "" if v.confident else v.caveat,
                 "in_query": int(v.in_query),
                 "n_relatives_with": v.n_relatives_with,
                 "n_relatives": v.n_relatives,
@@ -194,6 +224,16 @@ def write_tables(r: Results, outdir: Path,
                 "subclass": e.subclass if e else ""} for v in verdict_list])
     _write_ast(r, outdir)
     _write_matrix(r, verdict_list, outdir / AMR_DIR)
+    _write_mge(r, outdir)
+    if r.core_elements:
+        write_tsv(outdir / AMR_DIR / "core_elements.tsv",
+                  ("element_symbol", "isolates_in_group", "group_isolates",
+                   "pct_of_group"),
+                  [{"element_symbol": symbol, "isolates_in_group": n,
+                    "group_isolates": r.group_isolates,
+                    "pct_of_group": _pct(100 * n / r.group_isolates
+                                         if r.group_isolates else 0)}
+                   for symbol, n in sorted(r.core_elements.items())])
 
 
 # --------------------------------------------------------------------------
@@ -329,14 +369,159 @@ def _phenotypes(r: Results, out: list[str]) -> None:
         out += [f"    {line}" for line in wrapped[1:]]
 
 
+def _write_mge(r: Results, outdir: Path) -> None:
+    """The MGE comparison at the top, the evidence behind it nested."""
+    if not r.mge_genomes:
+        return
+    write_tsv(outdir / "mge_comparison.tsv",
+              ("element_symbol", "query_context", "relative_contexts",
+               "n_relatives_with_gene", "n_relatives_annotated", "verdict",
+               "what_changed", "caveat"),
+              [{"element_symbol": d.symbol, "query_context": d.query_context,
+                "relative_contexts": d.relative_contexts,
+                "n_relatives_with_gene": d.relatives_with_gene,
+                "n_relatives_annotated": d.relatives_compared,
+                "verdict": d.verdict, "what_changed": d.note,
+                "caveat": d.caveat}
+               for d in r.mge_diffs])
+
+    nested = outdir / MGE_DIR
+    write_tsv(nested / "amr_mge_context.tsv",
+              ("genome", "element_symbol", "contig", "replicon", "mge_class",
+               "recombinase_subfamily", "distance_bp"),
+              [{"genome": c.genome, "element_symbol": c.symbol,
+                "contig": c.contig, "replicon": c.replicon,
+                "mge_class": c.mge_class, "recombinase_subfamily": c.subfamily,
+                "distance_bp": c.distance if c.distance >= 0 else ""}
+               for found in r.mge_contexts.values()
+               for c in sorted(found.values(), key=lambda c: c.symbol)])
+    write_tsv(nested / "recombinases.tsv",
+              ("genome", "protein", "contig", "start", "stop", "subfamily",
+               "mge_class", "profile", "score"),
+              [{"genome": g.accession, "protein": h.protein,
+                "contig": h.contig, "start": h.start, "stop": h.stop,
+                "subfamily": h.subfamily, "mge_class": h.mge_class,
+                "profile": h.model, "score": f"{h.score:.1f}"}
+               for g in r.mge_genomes.values() for h in g.recombinases])
+    write_tsv(nested / "replicons.tsv",
+              ("genome", "contig", "length_bp", "kind", "basis"),
+              [{"genome": g.accession, "contig": p.name, "length_bp": p.length,
+                "kind": p.kind, "basis": p.basis}
+               for g in r.mge_genomes.values()
+               for p in g.replicons.values()
+               if p.kind != "unplaced"])
+
+
+def _mobile(r: Results, out: list[str]) -> None:
+    """What sits beside the query's AMR genes, and whether that is unusual."""
+    if not r.mge_genomes:
+        return
+    annotated = len(r.mge_contexts) - 1   # the query is in there too
+    hits = sum(len(g.recombinases) for g in r.mge_genomes.values())
+    out.append("")
+    out.append(f"mobile-element context (proMGE recombinases, "
+               f"{r.mge_window:,} bp window)")
+    out.append(f"  {hits} recombinase hits across the query and {annotated} "
+               f"relatives")
+
+    changed = [d for d in r.mge_diffs if d.verdict == "different"]
+    only = [d for d in r.mge_diffs if d.verdict == "query only"]
+    unsure = [d for d in r.mge_diffs if d.verdict == "inconclusive"]
+    if changed:
+        out.append("")
+        out.append("  AMR genes whose context differs from the relatives'")
+        for d in changed:
+            out.append(f"    {d.symbol:<22} query {d.query_context}")
+            out.append(f"    {'':<22} relatives {d.relative_contexts}")
+            if d.note:
+                out.append(f"    {'':<22} -> {d.note}")
+    else:
+        out.append("  no query AMR gene sits in a different context from "
+                   "its relatives")
+    if only:
+        out.append("")
+        out.append("  carried by the query alone, so nothing to compare: "
+                   + ", ".join(d.symbol for d in only))
+    if unsure:
+        out.append("")
+        out.append("  inconclusive: the assemblies cannot settle these "
+                   "(--show-all to report them anyway)")
+        for d in unsure:
+            out.append(f"    {d.symbol:<22} {d.query_context} vs "
+                       f"{d.relative_contexts}")
+            out.append(f"    {'':<22} {d.caveat}")
+    out.append("")
+    out.append("  proMGE's published profiles cover HUH relaxases, serine")
+    out.append("  recombinases and cas1 only: there are no tyrosine")
+    out.append("  recombinase models, so a gene with no hit nearby may still")
+    out.append("  be mobile. Plasmid calls marked plasmid-like are a")
+    out.append("  heuristic on draft assemblies, not a replicon typing.")
+
+
+def _core(r: Results, out: list[str]) -> None:
+    """Say what was left out, so it is hidden rather than lost."""
+    if not r.core_elements:
+        return
+    out.append("")
+    out.append(f"intrinsic elements hidden ({len(r.core_elements)})")
+    out.append(f"  carried by >={r.core_threshold:.0%} of the "
+               f"{r.group_isolates:,} isolates in this organism group, so "
+               f"they say")
+    out.append("  nothing about this isolate. --show-all keeps them; "
+               "they are listed in")
+    out.append(f"  {AMR_DIR}/core_elements.tsv and remain in the raw "
+               "AMRFinderPlus output.")
+    for symbol, n in sorted(r.core_elements.items()):
+        share = n / r.group_isolates if r.group_isolates else 0
+        out.append(f"    {symbol:<22} {n:>9,} isolates  {share:.1%}")
+
+
+def _confidence(r: Results, out: list[str]) -> None:
+    """What the assemblies themselves will not support."""
+    poor = sorted(acc for acc, why in r.fragmented.items() if why)
+    if not (poor or r.query_caveat):
+        return
+    out.append("")
+    out.append("assembly quality")
+    if r.query_caveat:
+        out.append(f"  the query is fragmented: {r.query_caveat}")
+    if poor:
+        out.append(f"  {len(poor)} of {len(r.fragmented)} relatives are too "
+                   f"fragmented to argue from absence:")
+        for acc in poor[:6]:
+            out.append(f"    {acc:<18} {r.fragmented[acc]}")
+        if len(poor) > 6:
+            out.append(f"    and {len(poor) - 6} more")
+    out.append("  a gene absent from a fragmented assembly may be missing "
+               "from the")
+    out.append("  assembly rather than the genome, so gains, losses and "
+               "context changes")
+    if r.show_all:
+        out.append("  that rest on it are reported as firm anyway "
+                   "(--show-all).")
+    else:
+        out.append("  that rest on one are marked inconclusive. "
+                   "--show-all reports them.")
+
+
 def _files(r: Results, out: list[str]) -> None:
     top = ["report.txt", "summary.tsv", "amr_comparison.tsv"]
     if r.relative_ast or r.cluster_ast:
         top.append("ast_comparison.tsv")
+    if r.mge_genomes:
+        top.append("mge_comparison.tsv")
     if r.figure:
         top.append("phylogeny.png")
 
     nested = [f"{AMR_DIR}/amr_matrix.tsv", f"{AMR_DIR}/query_amrfinder.tsv"]
+    if r.core_elements:
+        nested.append(f"{AMR_DIR}/core_elements.tsv")
+    if r.mge_genomes:
+        nested += [f"{MGE_DIR}/amr_mge_context.tsv",
+                   f"{MGE_DIR}/recombinases.tsv", f"{MGE_DIR}/replicons.tsv"]
+        nested += [f"{CONTIG_DIR}/{name}" for name in
+                   ("gained_amr.fna", "new_recombinase.fna")
+                   if (r.outdir / CONTIG_DIR / name).exists()]
     if r.figure:
         nested += [f"{PHYLO_DIR}/phylogeny.svg", f"{PHYLO_DIR}/phylogeny.nwk"]
     if r.tree:
@@ -352,7 +537,7 @@ def write(r: Results, outdir: Path) -> str:
     """Write every output file and return the plain-text report."""
     outdir.mkdir(parents=True, exist_ok=True)
     verdict_list = verdicts(r.query_symbols, r.relative_elements,
-                            len(r.relatives))
+                            len(r.relatives), r.fragmented, r.query_caveat)
     write_tables(r, outdir, verdict_list)
     rows = _relative_rows(r)
 
@@ -362,6 +547,9 @@ def write(r: Results, outdir: Path) -> str:
     _context(r, rows, out)
     _genes(r, rows, verdict_list, out)
     _phenotypes(r, out)
+    _mobile(r, out)
+    _core(r, out)
+    _confidence(r, out)
     _files(r, out)
 
     text = "\n".join(out) + "\n"
