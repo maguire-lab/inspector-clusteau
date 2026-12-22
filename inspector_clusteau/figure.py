@@ -1,0 +1,164 @@
+"""The phylogeny figure: pruned SNP tree, grafted query, resistome grid.
+
+Bio.Phylo lays the tree out and matplotlib draws it, so the only thing here
+is the arrangement: a tree panel beside a presence/absence panel sharing one
+y axis.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")  # chosen before pyplot: no display on a compute node
+
+from Bio import Phylo
+from Bio.Phylo.BaseTree import Tree
+from matplotlib import pyplot as plt
+from matplotlib.colors import ListedColormap
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
+
+log = logging.getLogger(__name__)
+
+QUERY_LABEL = "QUERY"
+
+_QUERY = "#c2410c"    # the query itself
+_SHARED = "#1f4e79"   # relative carries it, so does the query
+_GAINED = "#6d28d9"   # relative carries it, the query does not
+_ABSENT = "#eef0f2"
+
+# Cell states, in the order the colormap indexes them.
+_ABSENT_I, _SHARED_I, _GAINED_I, _QUERY_I = range(4)
+_CMAP = ListedColormap([_ABSENT, _SHARED, _GAINED, _QUERY])
+
+
+@dataclass
+class TipAnnotation:
+    """What the grid shows for one genome."""
+
+    label: str
+    elements: set[str]
+    is_query: bool = False
+
+
+def _cell_state(symbol: str, ann: TipAnnotation,
+                query_elements: set[str]) -> int:
+    if symbol not in ann.elements:
+        return _ABSENT_I
+    if ann.is_query:
+        return _QUERY_I
+    return _SHARED_I if symbol in query_elements else _GAINED_I
+
+
+def render(tree: Tree, annotations: Mapping[str, TipAnnotation],
+           columns: Sequence[str], verdicts: Mapping[str, str],
+           path: Path, *, title: str,
+           scale_unit: str = "SNPs") -> Path:
+    """Write the figure. `columns` is the element order, left to right."""
+    order = [t.name for t in tree.get_terminals()]
+    n_rows, n_cols = len(order), len(columns)
+    query_elements = next(
+        (a.elements for a in annotations.values() if a.is_query), set())
+
+    label_chars = max((len(a.label) for a in annotations.values()), default=10)
+    header_chars = max((len(c) for c in columns), default=4)
+
+    # Panels sized in inches, then converted to figure fractions: tree,
+    # tip labels (drawn on the tree's right edge), grid, legend.
+    tree_in, grid_in = 2.6, max(n_cols * 0.19, 0.6)
+    label_in, legend_in = label_chars * 0.062, 1.75
+    head_in, foot_in = 0.54 + header_chars * 0.062, 0.62
+    fig_w = 0.25 + tree_in + label_in + grid_in + legend_in
+    fig_h = head_in + n_rows * 0.24 + foot_in
+    fig = plt.figure(figsize=(fig_w, fig_h))
+    gs = fig.add_gridspec(
+        1, 2, width_ratios=[tree_in, grid_in],
+        wspace=label_in / ((tree_in + grid_in) / 2),
+        left=0.25 / fig_w, right=(0.25 + tree_in + label_in + grid_in) / fig_w,
+        top=1 - head_in / fig_h, bottom=foot_in / fig_h)
+    ax_tree = fig.add_subplot(gs[0, 0])
+    ax_grid = fig.add_subplot(gs[0, 1])
+
+    # Bio.Phylo does the layout; labels go in the grid panel instead, so the
+    # tree panel draws no text of its own.
+    Phylo.draw(tree, axes=ax_tree, do_show=False,
+               show_confidence=False, label_func=lambda c: "")
+    ax_tree.set_ylabel("")
+    ax_tree.set_xlabel(scale_unit, fontsize=8)
+    ax_tree.tick_params(axis="x", labelsize=7)
+    for side in ("top", "right", "left"):
+        ax_tree.spines[side].set_visible(False)
+
+    # Tip labels sit once, between the tree and the grid. The panels are not
+    # sharey: a shared axis would draw this set of labels on both.
+    ax_tree.set_ylim(n_rows + 0.5, 0.5)
+    ax_grid.set_ylim(n_rows + 0.5, 0.5)
+    ax_tree.set_yticks([])
+
+    # Mark the query's branch: it was placed by ANI, not inferred.
+    query_row = next((i for i, name in enumerate(order)
+                      if annotations.get(name, None)
+                      and annotations[name].is_query), None)
+    if query_row is not None:
+        depths = tree.depths()
+        tip = next(t for t in tree.get_terminals()
+                   if t.name == order[query_row])
+        ax_tree.plot([depths[tip]], [query_row + 1], marker="o",
+                     markersize=5, color=_QUERY, zorder=5)
+
+    matrix = [[_cell_state(symbol, annotations[name], query_elements)
+               for symbol in columns] for name in order]
+    ax_grid.imshow(matrix, cmap=_CMAP, vmin=0, vmax=3, aspect="auto",
+                   extent=(-0.5, n_cols - 0.5, n_rows + 0.5, 0.5),
+                   interpolation="nearest")
+    ax_grid.set_xticks(range(n_cols))
+    ax_grid.set_xticklabels(columns, rotation=90, fontsize=7,
+                            family="monospace")
+    for label, symbol in zip(ax_grid.get_xticklabels(), columns):
+        verdict = verdicts.get(symbol, "")
+        if verdict == "query_unique":
+            label.set_color(_QUERY)
+        elif verdict in ("relative_only",
+                         "absent_from_query_universal_in_relatives"):
+            label.set_color(_GAINED)
+    ax_grid.xaxis.set_ticks_position("top")
+    ax_grid.set_yticks(range(1, n_rows + 1))
+    ax_grid.set_yticklabels([annotations[name].label for name in order],
+                            fontsize=7.5, family="monospace", ha="right")
+    ax_grid.yaxis.set_ticks_position("left")
+    for tick, name in zip(ax_grid.get_yticklabels(), order):
+        if annotations[name].is_query:
+            tick.set_color(_QUERY)
+            tick.set_fontweight("bold")
+    ax_grid.tick_params(length=0, pad=5)
+    for spine in ax_grid.spines.values():
+        spine.set_visible(False)
+    # Hairlines between cells, so a long row stays readable.
+    ax_grid.set_xticks([x - 0.5 for x in range(n_cols + 1)], minor=True)
+    ax_grid.set_yticks([y + 0.5 for y in range(n_rows + 1)], minor=True)
+    ax_grid.grid(which="minor", color="white", linewidth=1.4)
+
+    fig.suptitle(title, x=0.03, y=1 - 0.28 / fig_h, ha="left",
+                 fontsize=11, fontweight="bold")
+    legend_x = (0.25 + tree_in + label_in + grid_in + 0.18) / fig_w
+    fig.legend(handles=[
+        Patch(facecolor=_QUERY, label="carried by the query"),
+        Patch(facecolor=_SHARED, label="shared with the query"),
+        Patch(facecolor=_GAINED, label="absent from the query"),
+        Patch(facecolor=_ABSENT, label="absent"),
+        Line2D([0], [0], marker="o", color=_QUERY, linestyle="",
+               label="query, placed by ANI"),
+    ], loc="upper left", bbox_to_anchor=(legend_x, 1 - head_in / fig_h),
+        frameon=False, fontsize=7.5, handlelength=1.2)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, format="svg", bbox_inches="tight")
+    fig.savefig(path.with_suffix(".png"), dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    log.info("wrote %s", path)
+    return path

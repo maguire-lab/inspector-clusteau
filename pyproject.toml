@@ -1,0 +1,86 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inspector-clusteau"
+version = "0.0.1"
+description = "Find the closest NCBI Pathogen Detection relatives of a local genome and summarise relative contextual data (time, place, AST if available) and compare AMR genotypes."
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+keywords = ["bioinformatics", "antimicrobial-resistance", "genomics",
+            "pathogen-detection", "amrfinderplus", "ani"]
+classifiers = [
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Programming Language :: Python :: 3",
+]
+dependencies = ["requests>=2.25", "biopython>=1.80", "matplotlib>=3.5"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7", "mypy>=1.0", "ruff>=0.4"]
+
+[project.scripts]
+inspector-clusteau = "inspector_clusteau.cli:main"
+clusteau = "inspector_clusteau.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["inspector_clusteau*"]
+
+[tool.setuptools.package-data]
+inspector_clusteau = ["py.typed"]
+
+# --------------------------------------------------------------------------
+# pixi: one lockfile covering the Python package and the external tools.
+# skani and AMRFinderPlus come from bioconda, so `pixi install` is the whole
+# setup; no separate conda environment or manual PATH juggling.
+# --------------------------------------------------------------------------
+[tool.pixi.workspace]
+channels = ["conda-forge", "bioconda"]
+platforms = ["linux-64", "linux-aarch64", "osx-64", "osx-arm64"]
+
+[tool.pixi.dependencies]
+python = ">=3.9"
+requests = ">=2.25"
+skani = ">=0.2"
+ncbi-amrfinderplus = ">=4.0"
+biopython = ">=1.88,<2"
+matplotlib = ">=3.11.2,<4"
+
+[tool.pixi.pypi-dependencies]
+inspector-clusteau = { path = ".", editable = true }
+
+[tool.pixi.feature.dev.dependencies]
+pytest = ">=7"
+mypy = ">=1.0"
+ruff = ">=0.4"
+
+[tool.pixi.environments]
+default = { solve-group = "default" }
+dev = { features = ["dev"], solve-group = "default" }
+
+[tool.pixi.tasks]
+# AMRFinderPlus needs its reference database downloaded once.
+setup-db = { cmd = "amrfinder_update --force_update --database $CONDA_PREFIX/share/amrfinderplus/data", description = "Download the AMRFinderPlus database" }
+groups = { cmd = "inspector-clusteau --list-groups", description = "List PD organism groups" }
+
+[tool.pixi.feature.dev.tasks]
+test = { cmd = "pytest -q", description = "Run the unit tests" }
+lint = { cmd = "ruff check inspector_clusteau tests", description = "Lint" }
+typecheck = { cmd = "mypy inspector_clusteau", description = "Type-check" }
+check = { depends-on = ["lint", "typecheck", "test"], description = "All checks" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "ISC", "PL", "FURB"]
+ignore = ["PLR0913", "PLR0912", "PLR0915", "PLR2004"]
+
+[tool.mypy]
+ignore_missing_imports = true

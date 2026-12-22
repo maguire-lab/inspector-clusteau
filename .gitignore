@@ -1,0 +1,14 @@
+# pixi
+.pixi/
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+# tool output
+inspector_clusteau_out/
+results/
