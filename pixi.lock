@@ -10124,7 +10124,7 @@ packages:
   - pytest>=7 ; extra == 'dev'
   - mypy>=1.0 ; extra == 'dev'
   - ruff>=0.4 ; extra == 'dev'
-  requires_python: '>=3.9'
+  requires_python: '>=3.10'
 - pypi: https://files.pythonhosted.org/packages/0c/5b/398c0cdbd63b9e1d61993a83554e5026e3190a4337c03fc05642a0115dfc/ruff-0.17.8-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl
   name: ruff
   version: 0.17.8

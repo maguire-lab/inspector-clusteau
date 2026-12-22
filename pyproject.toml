@@ -7,7 +7,7 @@ name = "inspector-clusteau"
 version = "0.0.2"
 description = "Find the closest NCBI Pathogen Detection relatives of a local genome and summarise relative contextual data (time, place, AST if available) and compare AMR genotypes."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
 keywords = ["bioinformatics", "antimicrobial-resistance", "genomics",
@@ -42,7 +42,7 @@ channels = ["conda-forge", "bioconda"]
 platforms = ["linux-64", "linux-aarch64", "osx-64", "osx-arm64"]
 
 [tool.pixi.dependencies]
-python = ">=3.9"
+python = ">=3.10"
 requests = ">=2.25"
 skani = ">=0.2"
 ncbi-amrfinderplus = ">=4.0"
@@ -78,7 +78,7 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 88
-target-version = "py39"
+target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "ISC", "PL", "FURB"]

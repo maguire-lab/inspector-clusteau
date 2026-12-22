@@ -178,7 +178,7 @@ def _render(tree: Tree, annotations: Mapping[str, TipAnnotation],
     ax_grid.set_xticks(range(n_cols))
     ax_grid.set_xticklabels(columns, rotation=90, fontsize=7,
                             family="monospace")
-    for label, symbol in zip(ax_grid.get_xticklabels(), columns):
+    for label, symbol in zip(ax_grid.get_xticklabels(), columns, strict=True):
         verdict = verdicts.get(symbol, "")
         if verdict == "query_unique":
             label.set_color(_QUERY)
@@ -191,7 +191,7 @@ def _render(tree: Tree, annotations: Mapping[str, TipAnnotation],
                             fontsize=7.5, family="monospace", ha="right",
                             linespacing=1.45)
     ax_grid.yaxis.set_ticks_position("left")
-    for tick, name in zip(ax_grid.get_yticklabels(), order):
+    for tick, name in zip(ax_grid.get_yticklabels(), order, strict=True):
         if annotations[name].is_query:
             tick.set_color(_QUERY)
             tick.set_fontweight("bold")
