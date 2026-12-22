@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build distributions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Tag, pyproject.toml and __version__ must agree
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python - <<'PY'
+          import os, pathlib, re, sys, tomllib
+
+          tag = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          pyproject = tomllib.loads(
+              pathlib.Path("pyproject.toml").read_text())["project"]["version"]
+          source = re.search(
+              r'__version__ = "([^"]+)"',
+              pathlib.Path("inspector_clusteau/__init__.py").read_text()).group(1)
+
+          print(f"tag {tag}, pyproject {pyproject}, __version__ {source}")
+          if not tag == pyproject == source:
+              sys.exit("version mismatch: bump both files to match the tag")
+          PY
+
+      - name: Build
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+
+      - name: Check metadata
+        run: twine check --strict dist/*
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: distributions
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    # Only a tag publishes; a manual run stops after building, so the
+    # workflow can be exercised without pushing to PyPI.
+    name: Publish to PyPI
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/inspector-clusteau
+    permissions:
+      id-token: write   # trusted publishing: an OIDC token, not an API token
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: distributions
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@v1.14.3

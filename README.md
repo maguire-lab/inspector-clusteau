@@ -4,6 +4,8 @@
 
 *It finds the cluster. Eventually.*
 
+[![CI](https://github.com/maguire-lab/inspector-clusteau/actions/workflows/ci.yml/badge.svg)](https://github.com/maguire-lab/inspector-clusteau/actions/workflows/ci.yml)
+
 Find the closest **NCBI Pathogen Detection** relatives of a local query genome,
 then summarise what is known about them: where and when they were collected,
 how their resistance genes compare with the query's, and any measured
