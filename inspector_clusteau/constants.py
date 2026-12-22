@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 PD_RESULTS = "https://ftp.ncbi.nlm.nih.gov/pathogen/Results"
-GENOMES_ALL = "https://ftp.ncbi.nlm.nih.gov/genomes/all"
 
 #: Generic client name. Deliberately carries no personal contact details.
 USER_AGENT = "inspector-clusteau/2.0 (NCBI Pathogen Detection comparative tool)"

@@ -9,19 +9,19 @@ then summarise what is known about them: where and when they were collected,
 how their resistance genes compare with the query's, and any measured
 antimicrobial susceptibility (AST) phenotypes they carry.
 
-**Note:** if you need this routinely and in near real-time, the better route is
+***Note:** if you need this routinely and in near real-time, the better route is
 to upload your bacterial data to NCBI and request inclusion in Pathogen
 Detection, which then does the clustering for you. See this
-[page](https://www.ncbi.nlm.nih.gov/pathogens/submit-data/) for details.
+[page](https://www.ncbi.nlm.nih.gov/pathogens/submit-data/) for details.*
 
 `inspector-clusteau` works entirely from the NCBI Pathogen Detection FTP site
-and the NCBI genome FTP site:
+and the NCBI datasets API:
 
 1. Download one representative genome from each PD cluster in the organism
    group. The representative is the lowest assembly accession in the cluster,
    so a run is reproducible; `--max-candidates` subsamples the clusters and
    `--rep-strategy` decides which ones are kept.
-2. Use `skani` to find the cluster representatives closest to the query.
+2. Use `skani` to find the cluster representatives closest to the query (by default batched to keep memory usage ~4GB)
 3. Download every genome in the best-matching cluster, or clusters where the
    top hits tie, together with that cluster's SNP phylogeny, isolate metadata
    and PD's own AMR gene calls.
@@ -30,16 +30,13 @@ and the NCBI genome FTP site:
    data and the resistome differences between them and the query.
 6. Generate a phylogeny figure that captures those comparisons.
 
-PD clusters are built by wgMLST and the SNPs are called within them
-afterwards, so the `PDS` accessions used throughout are PD's SNP clusters.
-
 ## Installation
 
 [pixi](https://pixi.sh) handles the python packages and the bioconda tools:
 
 ```bash
 pixi install -e dev     # python, requests, biopython, matplotlib,
-                        # skani and AMRFinderPlus
+                        # skani, AMRFinderPlus and the NCBI datasets CLI
 pixi run setup-db       # download the AMRFinderPlus reference database (once)
 ```
 
@@ -51,8 +48,8 @@ pixi run inspector-clusteau --query my_assembly.fna --group Klebsiella \
 
 ### Without pixi
 
-Plain pip works too, but then `skani` and `amrfinder` must already be on
-`PATH`:
+Plain pip works too, but then `skani`, `amrfinder` and `datasets` (the NCBI
+datasets CLI) must already be on `PATH`:
 
 ```bash
 pip install -e ".[dev]"
@@ -81,11 +78,11 @@ inspector-clusteau \
     --max-candidates 400 --rep-strategy random --outdir results
 ```
 
-**Note:** `--group` is the directory name under `pathogen/Results` — these are NCBI PD group
+***Note**: `--group` is the directory name under `pathogen/Results` — these are NCBI PD group
 names, not species: `Klebsiella` (not `Klebsiella_pneumoniae`),
 `Escherichia_coli_Shigella`, `Salmonella`, `Campylobacter`. `--organism` is
 separate: it goes to AMRFinderPlus for point-mutation calling and uses
-AMRFinder's own naming (`Klebsiella_pneumoniae`, `Campylobacter`).
+AMRFinder's own naming (`Klebsiella_pneumoniae`, `Campylobacter`).*
 
 
 ### Parameters
@@ -126,7 +123,8 @@ required unless you are using `--list-groups`.
 | `--amrfinder-db DIR` | AMRFinderPlus database directory (default: `$AMRFINDER_DB`) |
 | `--amrfinder-arg ARG` | extra argument passed through to AMRFinderPlus; repeat for more than one |
 | `--threads N` | threads for skani and AMRFinderPlus (default 8) |
-| `--download-threads N` | parallel FTP downloads (default 6) |
+| `--skani-memory GB` | approximate memory ceiling for one skani call; references are batched to stay under it (default 4) |
+| `--download-threads N` | `datasets rehydrate --max-workers`, 1-30 (default 8) |
 
 **Modes**
 
@@ -180,10 +178,6 @@ ast  relatives 5/10 tested; matched clusters 68/3584; group 4428
     florfenicol, gentamicin, nalidixic acid, telithromycin
 ```
 
-The `ast` block is measured phenotype only, over the relatives themselves: no
-genotype is used to predict or explain it. Only antibiotics with some
-resistance are listed; everything fully susceptible is rolled into one line.
-
 ## Data sources
 
 Everything the analysis needs is published as flat files on the PD FTP site.
@@ -195,7 +189,7 @@ a single table.
 |---|---|---|
 | `Clusters/*.cluster_list.tsv` | every PD isolate → SNP cluster (`PDS_acc`) → assembly accession | ~7 MB |
 | `AMR/*.amr.metadata.tsv` | isolate metadata + AMR genotypes + AST phenotypes | 130 MB–900 MB by group |
-| `genomes/all/GCA/...` | the candidate assembly FASTAs | ~2 MB each |
+| NCBI datasets CLI | the candidate assembly FASTAs | ~2 MB each |
 | `SNP_trees/PDS*.tar.gz` | newick tree + VCF for the best-matching cluster | kB to 100s of MB |
 
 Everything is cached under `--cache`, so the large download happens once per organism group and later runs reuse it.

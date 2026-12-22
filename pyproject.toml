@@ -45,6 +45,7 @@ python = ">=3.9"
 requests = ">=2.25"
 skani = ">=0.2"
 ncbi-amrfinderplus = ">=4.0"
+ncbi-datasets-cli = ">=16"
 biopython = ">=1.88,<2"
 matplotlib = ">=3.11.2,<4"
 

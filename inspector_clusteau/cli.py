@@ -106,7 +106,12 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--amrfinder-arg", action="append", default=[],
                        help="extra argument passed through to AMRFinderPlus")
     group.add_argument("--threads", type=int, default=8)
-    group.add_argument("--download-threads", type=int, default=6)
+    group.add_argument("--skani-memory", type=float,
+                       default=ani.DEFAULT_MEMORY_GB,
+                       help="approximate memory ceiling in GB for one skani "
+                            "call; references are batched to stay under it "
+                            f"(default: {ani.DEFAULT_MEMORY_GB:g})")
+    group.add_argument("--download-threads", type=int, default=8)
 
     group = parser.add_argument_group("modes")
     group.add_argument("--list-groups", action="store_true",
@@ -249,11 +254,12 @@ def run(args: argparse.Namespace) -> str:
         log.info("stage 1: screening %d of %d SNP clusters (--max-candidates)",
                  coverage.clusters_screened, coverage.clusters_available)
 
-    assemblies = AssemblyCache(session, cache, args.download_threads)
+    assemblies = AssemblyCache(cache, args.download_threads)
     screened = {i.asm_acc: i for i in representatives}
     fasta = assemblies.fetch(list(screened), "representative assemblies")
     workdir = outdir / "work"
-    stage1 = ani.compare(args.query, fasta, workdir,
+    batch = ani.batch_for_memory(args.skani_memory)
+    stage1 = ani.compare(args.query, fasta, workdir, batch_size=batch,
                          threads=args.threads, min_af=args.min_af,
                          preset=args.skani_preset)
     if not stage1:
@@ -280,7 +286,7 @@ def run(args: argparse.Namespace) -> str:
         stage2 = ani.compare(
             args.query, assemblies.fetch(list(expanded),
                                          "cluster-member assemblies"),
-            workdir, threads=args.threads,
+            workdir, threads=args.threads, batch_size=batch,
             min_af=args.min_af, preset=args.skani_preset)
 
     # 5. Combined ranking.
