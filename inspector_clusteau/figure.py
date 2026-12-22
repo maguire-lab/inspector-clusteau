@@ -11,6 +11,7 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import matplotlib
 
@@ -27,10 +28,47 @@ log = logging.getLogger(__name__)
 
 QUERY_LABEL = "QUERY"
 
-_QUERY = "#c2410c"    # the query itself
-_SHARED = "#1f4e79"   # relative carries it, so does the query
-_GAINED = "#6d28d9"   # relative carries it, the query does not
-_ABSENT = "#eef0f2"
+#: seaborn's "colorblind" palette, hard-coded rather than taking the
+#: dependency: seaborn itself stores these as literals, so there is nothing
+#: to compute. Derived from Okabe & Ito's colour-universal design set, which
+#: stays distinguishable under deuteranopia, protanopia and tritanopia.
+_CB_BLUE = "#0173B2"
+_CB_VERMILLION = "#D55E00"
+_CB_PURPLE = "#CC78BC"
+
+BACKGROUND = "white"
+
+#: Fonts in preference order. DejaVu is matplotlib's default, so leaving it
+#: makes every figure look like every other untouched matplotlib figure; it
+#: stays last only as the guaranteed fallback. Helvetica and Arial cover
+#: macOS and Windows, Nimbus Sans and Liberation Sans their metric-compatible
+#: free equivalents on Linux.
+_SANS = ("Helvetica", "Arial", "Nimbus Sans", "Liberation Sans",
+         "Helvetica Neue", "DejaVu Sans")
+_MONO = ("Source Code Pro", "IBM Plex Mono", "Menlo", "Consolas",
+         "Liberation Mono", "DejaVu Sans Mono")
+
+#: Applied only while the figure is drawn, so importing this module does not
+#: reconfigure matplotlib for the rest of the process.
+_STYLE: Any = {
+    "font.family": "sans-serif",
+    "font.sans-serif": list(_SANS),
+    "font.monospace": list(_MONO),
+    "axes.facecolor": BACKGROUND,
+    "figure.facecolor": BACKGROUND,
+    "savefig.facecolor": BACKGROUND,
+    "axes.edgecolor": "#444444",
+    "text.color": "#111111",
+    "axes.labelcolor": "#111111",
+    "xtick.color": "#444444",
+    "ytick.color": "#444444",
+}
+
+_QUERY = _CB_VERMILLION   # the query itself
+_SHARED = _CB_BLUE        # relative carries it, so does the query
+_GAINED = _CB_PURPLE      # relative carries it, the query does not
+#: Not a palette hue: an empty cell is background, so it must recede.
+_ABSENT = "#EAEAEA"
 
 # Cell states, in the order the colormap indexes them.
 _ABSENT_I, _SHARED_I, _GAINED_I, _QUERY_I = range(4)
@@ -44,6 +82,13 @@ class TipAnnotation:
     label: str
     elements: set[str]
     is_query: bool = False
+    #: Isolate context (year, place, epi type, disease), drawn beneath the
+    #: label. Empty for the query, which has no PD metadata.
+    detail: str = ""
+
+    @property
+    def text(self) -> str:
+        return f"{self.label}\n{self.detail}" if self.detail else self.label
 
 
 def _cell_state(symbol: str, ann: TipAnnotation,
@@ -57,16 +102,28 @@ def _cell_state(symbol: str, ann: TipAnnotation,
 
 def render(tree: Tree, annotations: Mapping[str, TipAnnotation],
            columns: Sequence[str], verdicts: Mapping[str, str],
-           path: Path, *, title: str,
+           path: Path, *, title: str, png: Path | None = None,
            scale_unit: str = "SNPs") -> Path:
     """Write the figure. `columns` is the element order, left to right."""
+    with plt.rc_context(_STYLE):
+        return _render(tree, annotations, columns, verdicts, path,
+                       title=title, png=png, scale_unit=scale_unit)
+
+
+def _render(tree: Tree, annotations: Mapping[str, TipAnnotation],
+            columns: Sequence[str], verdicts: Mapping[str, str],
+            path: Path, *, title: str, png: Path | None,
+            scale_unit: str) -> Path:
     order = [t.name for t in tree.get_terminals()]
     n_rows, n_cols = len(order), len(columns)
     query_elements = next(
         (a.elements for a in annotations.values() if a.is_query), set())
 
-    label_chars = max((len(a.label) for a in annotations.values()), default=10)
+    label_chars = max((len(line) for a in annotations.values()
+                       for line in a.text.split("\n")), default=10)
     header_chars = max((len(c) for c in columns), default=4)
+    # A second line of metadata per tip needs taller rows to stay legible.
+    row_in = 0.36 if any(a.detail for a in annotations.values()) else 0.24
 
     # Panels sized in inches, then converted to figure fractions: tree,
     # tip labels (drawn on the tree's right edge), grid, legend.
@@ -74,8 +131,8 @@ def render(tree: Tree, annotations: Mapping[str, TipAnnotation],
     label_in, legend_in = label_chars * 0.062, 1.75
     head_in, foot_in = 0.54 + header_chars * 0.062, 0.62
     fig_w = 0.25 + tree_in + label_in + grid_in + legend_in
-    fig_h = head_in + n_rows * 0.24 + foot_in
-    fig = plt.figure(figsize=(fig_w, fig_h))
+    fig_h = head_in + n_rows * row_in + foot_in
+    fig = plt.figure(figsize=(fig_w, fig_h), facecolor=BACKGROUND)
     gs = fig.add_gridspec(
         1, 2, width_ratios=[tree_in, grid_in],
         wspace=label_in / ((tree_in + grid_in) / 2),
@@ -83,6 +140,8 @@ def render(tree: Tree, annotations: Mapping[str, TipAnnotation],
         top=1 - head_in / fig_h, bottom=foot_in / fig_h)
     ax_tree = fig.add_subplot(gs[0, 0])
     ax_grid = fig.add_subplot(gs[0, 1])
+    for axes in (ax_tree, ax_grid):
+        axes.set_facecolor(BACKGROUND)
 
     # Bio.Phylo does the layout; labels go in the grid panel instead, so the
     # tree panel draws no text of its own.
@@ -128,8 +187,9 @@ def render(tree: Tree, annotations: Mapping[str, TipAnnotation],
             label.set_color(_GAINED)
     ax_grid.xaxis.set_ticks_position("top")
     ax_grid.set_yticks(range(1, n_rows + 1))
-    ax_grid.set_yticklabels([annotations[name].label for name in order],
-                            fontsize=7.5, family="monospace", ha="right")
+    ax_grid.set_yticklabels([annotations[name].text for name in order],
+                            fontsize=7.5, family="monospace", ha="right",
+                            linespacing=1.45)
     ax_grid.yaxis.set_ticks_position("left")
     for tick, name in zip(ax_grid.get_yticklabels(), order):
         if annotations[name].is_query:
@@ -156,9 +216,13 @@ def render(tree: Tree, annotations: Mapping[str, TipAnnotation],
     ], loc="upper left", bbox_to_anchor=(legend_x, 1 - head_in / fig_h),
         frameon=False, fontsize=7.5, handlelength=1.2)
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, format="svg", bbox_inches="tight")
-    fig.savefig(path.with_suffix(".png"), dpi=200, bbox_inches="tight")
+    png = png or path.with_suffix(".png")
+    for target in (path, png):
+        target.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, format="svg", bbox_inches="tight",
+                facecolor=BACKGROUND, transparent=False)
+    fig.savefig(png, dpi=200, bbox_inches="tight",
+                facecolor=BACKGROUND, transparent=False)
     plt.close(fig)
     log.info("wrote %s", path)
     return path

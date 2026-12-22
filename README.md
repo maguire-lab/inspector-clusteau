@@ -30,6 +30,10 @@ and the NCBI datasets API:
    data and the resistome differences between them and the query.
 6. Generate a phylogeny figure that captures those comparisons.
 
+Several queries can share one run (`--query a.fna b.fna`, or
+`--query-list`). Step 1 is done once for the whole batch; the rest
+runs per genome, each into its own results directory.
+
 ![Klebsiella Query Phylogeny](https://raw.githubusercontent.com/maguire-lab/inspector-clusteau/main/docs/phylogeny.png)
 
 ## Installation
@@ -70,8 +74,14 @@ inspector-clusteau --list-groups
 inspector-clusteau \
     --query my_assembly.fna \
     --group Klebsiella \
+    --organism Klebsiella_pneumoniae
+
+# a batch: the group is downloaded and screened once for all of them
+inspector-clusteau \
+    --query-list isolates.txt \
+    --group Klebsiella \
     --organism Klebsiella_pneumoniae \
-    --outdir results
+    --outdir batch_results
 
 # subsampled, for a quick look at a large group
 inspector-clusteau \
@@ -89,14 +99,16 @@ AMRFinder's own naming (`Klebsiella_pneumoniae`, `Campylobacter`).*
 
 ### Parameters
 
-Every option, grouped as `--help` groups them. `--query` and `--group` are
+Every option, grouped as `--help` groups them. `--group` and one of
+`--query` / `--query-list` are
 required unless you are using `--list-groups`.
 
 | Option | Effect |
 |---|---|
-| `--query FASTA` | query genome, nucleotide FASTA |
+| `--query FASTA [FASTA ...]` | query genome(s), nucleotide FASTA |
+| `--query-list FILE` | file of query FASTA paths, one per line; `#` comments and blank lines ignored |
 | `--group NAME` | PD organism group: the directory name under `pathogen/Results` |
-| `--outdir DIR` | where results are written (default `inspector_clusteau_out`) |
+| `--outdir DIR` | where results are written (default: a timestamped directory named after the query, e.g. `20260131-140522_my_assembly`); with several queries it becomes a parent holding one subdirectory per query |
 | `--cache DIR` | persistent cache for PD tables and assemblies (default `~/.cache/inspector_clusteau`) |
 | `-v`, `--verbose` | debug logging |
 | `-q`, `--quiet` | warnings and errors only |
@@ -137,26 +149,35 @@ required unless you are using `--list-groups`.
 
 ### Outputs
 
-| File | Contents |
-|---|---|
-| `report.txt` | concise plain-text summary (also printed to stdout) |
-| `phylogeny.svg`, `.png` | SNP tree of the relatives with the query grafted in, annotated with the resistome |
-| `phylogeny.nwk` | the same pruned tree in Newick, for iTOL / ggtree / FigTree |
-| `relatives.tsv` | ranked relatives with full isolate metadata and AMR stats |
-| `ani_ranking_all.tsv` | every assembly that aligned, ranked by ANI |
-| `amr_matrix.tsv` | element × genome presence/absence (0/1) |
-| `amr_matrix_qualifiers.tsv` | same shape, showing PD's call qualifiers |
-| `amr_comparison.tsv` | per-element verdicts: `shared_all`, `shared_some`, `query_unique`, `relative_only` |
-| `query_amrfinder.tsv` | raw AMRFinderPlus output for the query |
-| `ast_summary_relatives.tsv` | AST summary over the closest relatives |
-| `ast_summary_clusters.tsv` | AST summary over the matched clusters |
-| `ast_by_isolate.tsv` | per-isolate, per-antibiotic phenotypes |
-| `PDS*.tar.gz` | newick tree, VCF and SNP data for the best cluster |
+Results go to `--outdir`, or to a timestamped directory named after the query
+(`20260131-140522_my_assembly`) so repeated runs on one genome sit side by
+side rather than overwriting. Five headline files sit at the top level; the
+rest are grouped in `amr/` and `phylogeny/`.
 
-AST files appear only when PD has phenotype data for the isolates found.
+```
+report.txt              concise plain-text summary (also printed to stdout)
+summary.tsv             ranked relatives: ANI, ANI distance, AF, isolate
+                        metadata and per-relative AMR counts
+amr_comparison.tsv      per-element verdict (shared_all, shared_some,
+                        query_unique, relative_only) with class annotation
+ast_comparison.tsv      measured phenotype per antibiotic, relatives against
+                        their clusters; only when PD has AST for them
+phylogeny.png           SNP tree of the relatives with the query grafted in,
+                        annotated with the resistome; tips show year,
+                        location and whichever of epi_type /
+                        isolation_source / host_disease PD has filled in
+                        for most of them. White background, seaborn's
+                        colourblind palette, no DejaVu
+amr/
+  amr_matrix.tsv        element x genome presence/absence (0/1)
+  query_amrfinder.tsv   raw AMRFinderPlus output for the query
+phylogeny/
+  phylogeny.svg         the figure as vector, for editing
+  phylogeny.nwk         the pruned tree in Newick, for iTOL / ggtree / FigTree
+  PDS*.tar.gz           PD's newick tree, VCF and SNP data for the cluster
+```
 
-`report.txt` is deliberately terse — the TSVs hold the full data, so the report
-is a summary to read at a glance:
+`report.txt` is a terse summary primarily designed for quick screening in stdout:
 
 ```
 query     camp_query.fna

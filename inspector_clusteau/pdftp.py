@@ -83,11 +83,12 @@ def metadata_table(session: requests.Session, group: str, run: str,
 
 
 def cluster_tree(session: requests.Session, group: str, pds_acc: str,
-                 outdir: Path) -> Path | None:
+                 cache: Path) -> Path | None:
     """Newick tree and VCF bundle for one SNP cluster, if published.
 
     Bundles scale with cluster size: a few kB for a small cluster, but hundreds
-    of MB for one with thousands of members. It is always fetched.
+    of MB for one with thousands of members, so the result is cached and
+    later runs against the same cluster reuse it.
     """
     base = f"{PD_RESULTS}/{group}/latest_snps/SNP_trees/"
     try:
@@ -103,11 +104,17 @@ def cluster_tree(session: requests.Session, group: str, pds_acc: str,
     pick = max(exact or candidates)
     url = base + pick
 
+    dest = cache / "pd" / group / "trees" / pick
+    if dest.exists():
+        log.info("SNP tree bundle for %s is cached", pds_acc)
+        return dest
+
     size = content_length(session, url)
     if size:
         log.info("fetching SNP tree bundle for %s (%.0f MB)",
                  pds_acc, size / 1e6)
     try:
-        return download(session, url, outdir / pick)
+        # Already a .tar.gz, so it is stored as served.
+        return download(session, url, dest)
     except requests.RequestException:
         return None

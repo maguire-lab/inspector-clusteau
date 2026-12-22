@@ -17,13 +17,19 @@ from inspector_clusteau.analysis import (
     verdicts,
 )
 from inspector_clusteau.constants import META_FIELDS, SUMMARY_FIELDS
-from inspector_clusteau.models import AmrElement, Coverage, PhenotypeCount, Relative
+from inspector_clusteau.models import AmrElement, Coverage, Relative
 from inspector_clusteau.tsv import is_null, write_tsv
 
 log = logging.getLogger(__name__)
 
-AST_FIELDS = ("antibiotic", "n_tested", "n_resistant", "n_intermediate",
-              "n_susceptible", "pct_resistant", "other")
+AST_FIELDS = ("antibiotic", "relatives_tested", "relatives_R", "relatives_I",
+              "relatives_S", "relatives_pct_R", "clusters_tested",
+              "clusters_R", "clusters_I", "clusters_S", "clusters_pct_R",
+              "other")
+
+#: Subdirectories for everything that is not a headline output.
+AMR_DIR = "amr"
+PHYLO_DIR = "phylogeny"
 
 
 @dataclass
@@ -77,6 +83,7 @@ def _relative_rows(r: Results) -> list[dict[str, object]]:
             "PDS_acc": relative.pds_acc,
             "stage": relative.stage,
             "ANI": f"{relative.ani:.4f}",
+            "ANI_distance": f"{100.0 - relative.ani:.4f}",
             "AF_query": f"{relative.af_query:.2f}",
             "AF_ref": f"{relative.af_ref:.2f}",
             "n_amr_elements": len(present),
@@ -94,17 +101,18 @@ def _relative_rows(r: Results) -> list[dict[str, object]]:
 
 
 _RELATIVE_CORE = ("asm_acc", "target_acc", "PDS_acc", "stage", "ANI",
-                  "AF_query", "AF_ref", "n_amr_elements", "shared_with_query",
-                  "query_only", "relative_only", "jaccard", "has_ast")
+                  "ANI_distance", "AF_query", "AF_ref", "n_amr_elements",
+                  "shared_with_query", "query_only", "relative_only",
+                  "jaccard", "has_ast")
 _MATRIX_CORE = ("element_symbol", "in_query", "n_relatives_with", "type",
                 "subtype", "class", "subclass", "query_pct_identity",
                 "query_pct_coverage", "query_method")
 
 
-def _write_matrices(r: Results, verdict_list: Sequence[ElementVerdict],
-                    outdir: Path) -> None:
-    """Presence/absence (0/1) plus a parallel matrix of PD call qualifiers."""
-    presence, qualifiers = [], []
+def _write_matrix(r: Results, verdict_list: Sequence[ElementVerdict],
+                  outdir: Path) -> None:
+    """Element x genome presence/absence (0/1)."""
+    presence = []
     for verdict in sorted(verdict_list, key=lambda v: v.symbol):
         element = r.query_elements.get(verdict.symbol)
         shared: dict[str, object] = {
@@ -119,83 +127,73 @@ def _write_matrices(r: Results, verdict_list: Sequence[ElementVerdict],
             "query_pct_coverage": element.pct_coverage if element else "",
             "query_method": element.method if element else "",
         }
-        row, qrow = dict(shared), dict(shared)
+        row = dict(shared)
         for relative in r.relatives:
             elements = r.relative_elements.get(relative.target_acc, {})
-            found = verdict.symbol in elements
-            row[relative.asm_acc] = int(found)
-            qrow[relative.asm_acc] = elements.get(verdict.symbol, "") if found else "-"
+            row[relative.asm_acc] = int(verdict.symbol in elements)
         presence.append(row)
-        qualifiers.append(qrow)
 
     fields = list(_MATRIX_CORE) + [x.asm_acc for x in r.relatives]
     write_tsv(outdir / "amr_matrix.tsv", fields, presence)
-    write_tsv(outdir / "amr_matrix_qualifiers.tsv", fields, qualifiers)
-
-
-def _ast_rows(tallies: Sequence[PhenotypeCount]) -> list[dict[str, object]]:
-    return [{
-        "antibiotic": t.antibiotic,
-        "n_tested": t.tested,
-        "n_resistant": t.resistant,
-        "n_intermediate": t.intermediate,
-        "n_susceptible": t.susceptible,
-        "pct_resistant": _pct(t.pct_resistant),
-        "other": t.other_str,
-    } for t in tallies]
 
 
 def _write_ast(r: Results, outdir: Path) -> None:
-    for name, ast in (("ast_summary_relatives.tsv", r.relative_ast),
-                      ("ast_summary_clusters.tsv", r.cluster_ast)):
-        tallies = summarise_ast(ast)
-        if tallies:
-            write_tsv(outdir / name, AST_FIELDS, _ast_rows(tallies))
+    """One AST table: measured phenotype per antibiotic, relatives first.
+
+    Cluster columns give the same antibiotic across the relatives' whole
+    clusters, which is usually a much larger sample, so a thin relative
+    tally can be read in context.
+    """
+    relatives = {t.antibiotic: t for t in summarise_ast(r.relative_ast)}
+    clusters = {t.antibiotic: t for t in summarise_ast(r.cluster_ast)}
+    if not relatives and not clusters:
+        return
 
     rows = []
-    for target, phenotypes in sorted({**r.cluster_ast, **r.relative_ast}.items()):
-        cluster = r.cluster_of.get(target, "")
-        for drug, phenotype in sorted(phenotypes.items()):
-            rows.append({
-                "target_acc": target,
-                "asm_acc": r.metadata.get(target, {}).get("asm_acc", ""),
-                "is_relative": int(target in r.relative_ast),
-                "PDS_acc": cluster,
-                "antibiotic": drug,
-                "phenotype": phenotype,
-            })
-    if rows:
-        write_tsv(outdir / "ast_by_isolate.tsv",
-                  ("target_acc", "asm_acc", "is_relative", "PDS_acc",
-                   "antibiotic", "phenotype"), rows)
-
+    for drug in sorted(set(relatives) | set(clusters)):
+        rel, clu = relatives.get(drug), clusters.get(drug)
+        either = rel or clu
+        rows.append({
+            "antibiotic": drug,
+            "relatives_tested": rel.tested if rel else 0,
+            "relatives_R": rel.resistant if rel else 0,
+            "relatives_I": rel.intermediate if rel else 0,
+            "relatives_S": rel.susceptible if rel else 0,
+            "relatives_pct_R": _pct(rel.pct_resistant) if rel else "",
+            "clusters_tested": clu.tested if clu else 0,
+            "clusters_R": clu.resistant if clu else 0,
+            "clusters_I": clu.intermediate if clu else 0,
+            "clusters_S": clu.susceptible if clu else 0,
+            "clusters_pct_R": _pct(clu.pct_resistant) if clu else "",
+            "other": either.other_str if either else "",
+        })
+    write_tsv(outdir / "ast_comparison.tsv", AST_FIELDS, rows)
 
 
 def write_tables(r: Results, outdir: Path,
                  verdict_list: Sequence[ElementVerdict]) -> None:
-    """Write every TSV."""
-    write_tsv(outdir / "relatives.tsv",
+    """Write every TSV, headline tables at the top level."""
+    write_tsv(outdir / "summary.tsv",
               list(_RELATIVE_CORE) + [f for f in META_FIELDS
                                       if f not in ("target_acc", "asm_acc")],
               _relative_rows(r))
-    write_tsv(outdir / "ani_ranking_all.tsv",
-              ("asm_acc", "target_acc", "PDS_acc", "stage", "ANI",
-               "AF_query", "AF_ref", "ref_name"),
-              [{"asm_acc": x.asm_acc, "target_acc": x.target_acc,
-                "PDS_acc": x.pds_acc, "stage": x.stage,
-                "ANI": f"{x.ani:.4f}", "AF_query": f"{x.af_query:.2f}",
-                "AF_ref": f"{x.af_ref:.2f}", "ref_name": x.ref_name}
-               for x in r.ranked])
-    _write_matrices(r, verdict_list, outdir)
+    # One AMR comparison, carrying the annotation the qualifier matrix used
+    # to hold, so it stands alone without the matrix beside it.
     write_tsv(outdir / "amr_comparison.tsv",
               ("element_symbol", "verdict", "in_query", "n_relatives_with",
-               "n_relatives", "pct_relatives"),
+               "n_relatives", "pct_relatives", "type", "subtype", "class",
+               "subclass"),
               [{"element_symbol": v.symbol, "verdict": v.verdict,
                 "in_query": int(v.in_query),
                 "n_relatives_with": v.n_relatives_with,
                 "n_relatives": v.n_relatives,
-                "pct_relatives": _pct(v.pct_relatives)} for v in verdict_list])
+                "pct_relatives": _pct(v.pct_relatives),
+                "type": e.type if (e := r.query_elements.get(v.symbol)) else "",
+                "subtype": e.subtype if e else "",
+                "class": e.drug_class if e else "",
+                "subclass": e.subclass if e else ""} for v in verdict_list])
     _write_ast(r, outdir)
+    _write_matrix(r, verdict_list, outdir / AMR_DIR)
 
 
 # --------------------------------------------------------------------------
@@ -332,20 +330,22 @@ def _phenotypes(r: Results, out: list[str]) -> None:
 
 
 def _files(r: Results, out: list[str]) -> None:
-    names = ["relatives.tsv", "ani_ranking_all.tsv", "amr_matrix.tsv",
-             "amr_matrix_qualifiers.tsv", "amr_comparison.tsv",
-             "query_amrfinder.tsv"]
-    if r.relative_ast:
-        names.append("ast_summary_relatives.tsv")
-    if r.cluster_ast:
-        names += ["ast_summary_clusters.tsv", "ast_by_isolate.tsv"]
+    top = ["report.txt", "summary.tsv", "amr_comparison.tsv"]
+    if r.relative_ast or r.cluster_ast:
+        top.append("ast_comparison.tsv")
     if r.figure:
-        names += ["phylogeny.svg", "phylogeny.png", "phylogeny.nwk"]
+        top.append("phylogeny.png")
+
+    nested = [f"{AMR_DIR}/amr_matrix.tsv", f"{AMR_DIR}/query_amrfinder.tsv"]
+    if r.figure:
+        nested += [f"{PHYLO_DIR}/phylogeny.svg", f"{PHYLO_DIR}/phylogeny.nwk"]
     if r.tree:
-        names.append(r.tree.name)
+        nested.append(f"{PHYLO_DIR}/{r.tree.name}")
+
     out.append("")
-    out.append(f"files  {len(names)} written to the output directory")
-    out += [f"  {name}" for name in textwrap.wrap(" ".join(names), width=76)]
+    out.append("files")
+    out += [f"  {name}" for name in textwrap.wrap(" ".join(top), width=74)]
+    out += [f"  {name}" for name in textwrap.wrap(" ".join(nested), width=74)]
 
 
 def write(r: Results, outdir: Path) -> str:

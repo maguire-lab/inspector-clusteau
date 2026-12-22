@@ -5,9 +5,15 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import shutil
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
+
+import requests
 
 from inspector_clusteau import (
     __version__,
@@ -25,6 +31,7 @@ from inspector_clusteau.assemblies import AssemblyCache
 from inspector_clusteau.constants import ELEMENT_TYPES
 from inspector_clusteau.errors import ClusteauError
 from inspector_clusteau.fetch import make_session
+from inspector_clusteau.tsv import clean
 
 log = logging.getLogger("inspector_clusteau")
 
@@ -54,12 +61,19 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=EPILOG)
     parser.add_argument("--version", action="version",
                         version=f"%(prog)s {__version__}")
-    parser.add_argument("--query", type=Path,
-                        help="query genome FASTA (nucleotide)")
+    parser.add_argument("--query", type=Path, nargs="+", metavar="FASTA",
+                        help="query genome FASTA (nucleotide); give several "
+                             "to compare a batch against one group")
+    parser.add_argument("--query-list", type=Path, metavar="FILE",
+                        help="file of query FASTA paths, one per line; "
+                             "blank lines and # comments are ignored")
     parser.add_argument("--group",
                         help="PD organism group, i.e. the directory name under "
                              "pathogen/Results (e.g. Klebsiella)")
-    parser.add_argument("--outdir", type=Path, default=Path("inspector_clusteau_out"))
+    parser.add_argument("--outdir", type=Path, default=None,
+                       help="results directory (default: a timestamped "
+                            "directory named after the query, e.g. "
+                            "20260131-140522_my_assembly)")
     parser.add_argument(
         "--cache", type=Path,
         default=Path(os.environ.get(
@@ -147,6 +161,42 @@ def _relative_genotypes(row, types: list[str]) -> dict[str, str]:
 
 
 
+#: Candidates for the one context field shown beside year and location.
+#: PD populates these unevenly by organism group, so the figure picks
+#: whichever is filled in for most of the isolates actually plotted rather
+#: than showing three mostly-empty columns. Ties prefer the earlier field.
+_TIP_CONTEXT = ("epi_type", "isolation_source", "host_disease")
+
+#: Keeps one long free-text field from stretching the whole figure.
+_TIP_FIELD_CHARS = 26
+
+
+def _best_context(rows: Sequence[Mapping[str, str]]) -> str | None:
+    """The most complete of the context fields across these isolates."""
+    filled = {name: sum(1 for row in rows if clean(row.get(name)))
+              for name in _TIP_CONTEXT}
+    best = max(_TIP_CONTEXT,
+               key=lambda name: (filled[name], -_TIP_CONTEXT.index(name)))
+    return best if filled[best] else None
+
+
+def _tip_detail(row: Mapping[str, str], context: str | None) -> str:
+    """Year, place and the chosen context field, as one line."""
+    parts = []
+    year = clean(row.get("collection_date"))[:4]
+    if year.isdigit():
+        parts.append(year)
+    location = clean(row.get("geo_loc_name"))
+    if location:
+        parts.append(location)
+    value = clean(row.get(context)) if context else ""
+    if value:
+        if len(value) > _TIP_FIELD_CHARS:
+            value = value[:_TIP_FIELD_CHARS - 1] + "\u2026"
+        parts.append(value)
+    return " \u00b7 ".join(parts)
+
+
 def build_figure(
         relatives: Sequence[models.Relative],
         query_elements: Mapping[str, object],
@@ -155,6 +205,7 @@ def build_figure(
         outdir: Path,
         *,
         group: str,
+        metadata: Mapping[str, Mapping[str, str]] | None = None,
 ) -> Path | None:
     """Prune the cluster SNP tree to the relatives, graft the query, annotate.
 
@@ -194,53 +245,115 @@ def build_figure(
         query_symbols, {r.target_acc: relative_elements.get(r.target_acc, {})
                         for r in placed}, len(placed))}
 
+    rows = metadata or {}
+    plotted = [rows.get(r.target_acc, {}) for r in placed]
+    context = _best_context(plotted)
+    if context:
+        log.info("figure: labelling tips with year, location and %s", context)
     annotations = {figure.QUERY_LABEL: figure.TipAnnotation(
         label="QUERY", elements=query_symbols, is_query=True)}
     for r in placed:
         annotations[r.target_acc] = figure.TipAnnotation(
-            label=f"{r.asm_acc}  {r.ani:.2f}%",
+            label=r.asm_acc,
+            detail=_tip_detail(rows.get(r.target_acc, {}), context),
             elements=set(relative_elements.get(r.target_acc, {})))
 
     if missing:
         log.info("figure: %d of %d relatives sit outside cluster %s and are "
                  "omitted", len(missing), len(relatives), placed[0].pds_acc)
 
-    path = figure.render(
-        pruned, annotations, columns, verdict_of, outdir / "phylogeny.svg",
+    nested = outdir / report.PHYLO_DIR
+    figure.render(
+        pruned, annotations, columns, verdict_of, nested / "phylogeny.svg",
+        png=outdir / "phylogeny.png",
         title=f"{group} cluster {placed[0].pds_acc}")
-    phylo.write_newick(pruned, outdir / "phylogeny.nwk")
-    return path
+    phylo.write_newick(pruned, nested / "phylogeny.nwk")
+    return outdir / "phylogeny.png"
 
-def run(args: argparse.Namespace) -> str:
-    """Execute the pipeline and return the plain-text report."""
-    if not args.query or not args.group:
-        raise ClusteauError("--query and --group are required")
-    if not args.query.exists():
-        raise ClusteauError(f"query genome not found: {args.query}")
+def query_stem(query: Path) -> str:
+    """`isolate42.fna.gz` -> `isolate42`, compression suffixes included."""
+    name = query.name
+    for suffix in (".gz", ".bz2", ".xz", ".zst"):
+        if name.lower().endswith(suffix):
+            name = name[:-len(suffix)]
+            break
+    return Path(name).stem or "query"
 
-    types = _element_types(args.element_types)
-    session = make_session()
-    outdir, cache = args.outdir, args.cache
-    cache.mkdir(parents=True, exist_ok=True)
 
-    # 1. Locate the run and its tables.
+def resolve_queries(args: argparse.Namespace) -> list[Path]:
+    """Every query genome named on the command line or in --query-list."""
+    paths: list[Path] = list(args.query or [])
+    if args.query_list:
+        if not args.query_list.exists():
+            raise ClusteauError(f"query list not found: {args.query_list}")
+        paths += [Path(line.strip())
+                  for line in args.query_list.read_text().splitlines()
+                  if line.strip() and not line.lstrip().startswith("#")]
+    if not paths:
+        raise ClusteauError("--query or --query-list is required")
+
+    missing = [str(path) for path in paths if not path.exists()]
+    if missing:
+        raise ClusteauError("query genome not found: " + ", ".join(missing))
+
+    seen, unique = set(), []
+    for path in paths:
+        key = path.resolve()
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
+    return unique
+
+
+def default_outdir(query: Path, now: datetime | None = None) -> Path:
+    """Timestamped directory named after the query genome.
+
+    `isolate42.fna.gz` -> `20260131-140522_isolate42`, so repeated runs on
+    one genome sit side by side in time order instead of overwriting.
+    """
+    stamp = (now or datetime.now()).strftime("%Y%m%d-%H%M%S")
+    return Path(f"{stamp}_{query_stem(query)}")
+
+
+def _place(source: Path, destdir: Path) -> Path:
+    """Put a cached file in the results without a second copy on disk.
+
+    A hard link costs nothing; it falls back to copying when the cache and
+    the results are on different filesystems.
+    """
+    destdir.mkdir(parents=True, exist_ok=True)
+    dest = destdir / source.name
+    if dest.exists():
+        return dest
+    try:
+        os.link(source, dest)
+    except OSError:
+        shutil.copy2(source, dest)
+    return dest
+
+
+@dataclass
+class GroupData:
+    """Everything about one PD organism group, shared by every query."""
+
+    run: str
+    meta_path: Path
+    by_cluster: dict[str, list[models.Isolate]]
+    coverage: models.Coverage
+    assemblies: AssemblyCache
+    screened: dict[str, models.Isolate]
+    fasta: dict[str, Path]
+
+
+def prepare_group(args: argparse.Namespace, session: requests.Session,
+                  cache: Path) -> GroupData:
+    """Fetch and screen the group once, however many queries follow."""
     pdg = pdftp.latest_run(session, args.group)
     log.info("organism group %s, latest SNP run %s", args.group, pdg)
     isolates = pdftp.cluster_list(session, args.group, pdg, cache)
     log.info("cluster list: %d isolates", len(isolates))
     meta_path = pdftp.metadata_table(session, args.group, pdg, cache)
 
-    # 2. AMRFinderPlus on the query.
-    elements = amr.run(args.query, outdir,
-                       threads=args.threads, organism=args.organism,
-                       database=args.amrfinder_db,
-                       extra_args=args.amrfinder_arg)
-    query_elements = amr.by_symbol(elements, types)
-    log.info("query AMRFinderPlus: %d elements total, %d of type %s",
-             len(elements), len(query_elements), "/".join(types))
-
-    # 3. Stage 1: screen one representative per cluster, every cluster in the
-    #    group unless --max-candidates subsamples.
     by_cluster = analysis.group_by_cluster(isolates)
     if not by_cluster:
         raise ClusteauError("no candidate isolates with assemblies found")
@@ -257,37 +370,63 @@ def run(args: argparse.Namespace) -> str:
     assemblies = AssemblyCache(cache, args.download_threads)
     screened = {i.asm_acc: i for i in representatives}
     fasta = assemblies.fetch(list(screened), "representative assemblies")
-    workdir = outdir / "work"
+    return GroupData(run=pdg, meta_path=meta_path, by_cluster=by_cluster,
+                     coverage=coverage, assemblies=assemblies,
+                     screened=screened, fasta=fasta)
+
+
+def analyse_query(query: Path, outdir: Path, group: GroupData, *,
+                  args: argparse.Namespace, session: requests.Session,
+                  cache: Path, types: list[str]) -> str:
+    """Run one query genome against the prepared group."""
+    outdir.mkdir(parents=True, exist_ok=True)
+    log.info("%s -> %s", query.name, outdir)
+    # 2. AMRFinderPlus on the query.
+    elements = amr.run(query, outdir / report.AMR_DIR,
+                       threads=args.threads, organism=args.organism,
+                       database=args.amrfinder_db,
+                       extra_args=args.amrfinder_arg)
+    query_elements = amr.by_symbol(elements, types)
+    log.info("query AMRFinderPlus: %d elements total, %d of type %s",
+             len(elements), len(query_elements), "/".join(types))
+
+    # Stage 1: screen the group's cluster representatives.
+
+    assemblies, screened, fasta = group.assemblies, group.screened, group.fasta
     batch = ani.batch_for_memory(args.skani_memory)
-    stage1 = ani.compare(args.query, fasta, workdir, batch_size=batch,
-                         threads=args.threads, min_af=args.min_af,
-                         preset=args.skani_preset)
-    if not stage1:
-        raise ClusteauError(
-            "no screened assembly aligned to the query above --min-af. "
-            "Check that --group is the right organism group.")
-    log.info("stage 1: %d assemblies aligned; best ANI %.2f",
-             len(stage1), stage1[0].ani)
+    # skani scratch: intermediate, so it must not land in the results.
+    with tempfile.TemporaryDirectory(prefix=".skani-",
+                                     dir=outdir) as scratch:
+        workdir = Path(scratch)
+        stage1 = ani.compare(query, fasta, workdir, batch_size=batch,
+                             threads=args.threads, min_af=args.min_af,
+                             preset=args.skani_preset)
+        if not stage1:
+            raise ClusteauError(
+                "no screened assembly aligned to the query above --min-af. "
+                "Check that --group is the right organism group.")
+        log.info("stage 1: %d assemblies aligned; best ANI %.2f",
+                 len(stage1), stage1[0].ani)
 
-    # 4. Stage 2: expand the best clusters to full membership.
-    top = analysis.best_clusters(stage1, screened, limit=args.expand_clusters)
-    expanded = {i.asm_acc: i for cluster in top
-                for i in by_cluster.get(cluster, [])
-                if i.asm_acc and i.asm_acc not in screened}
-    if len(expanded) > args.max_expand:
-        log.info("stage 2: capping expansion at %d of %d cluster members "
-                 "(--max-expand)", args.max_expand, len(expanded))
-        expanded = {k: expanded[k] for k in sorted(expanded)[:args.max_expand]}
+        # 4. Stage 2: expand the best clusters to full membership.
+        top = analysis.best_clusters(stage1, screened, limit=args.expand_clusters)
+        expanded = {i.asm_acc: i for cluster in top
+                    for i in group.by_cluster.get(cluster, [])
+                    if i.asm_acc and i.asm_acc not in screened}
+        if len(expanded) > args.max_expand:
+            log.info("stage 2: capping expansion at %d of %d cluster members "
+                     "(--max-expand)", args.max_expand, len(expanded))
+            expanded = {k: expanded[k] for k in sorted(expanded)[:args.max_expand]}
 
-    stage2 = []
-    if expanded:
-        log.info("stage 2: expanding clusters %s -> %d further assemblies",
-                 ", ".join(top), len(expanded))
-        stage2 = ani.compare(
-            args.query, assemblies.fetch(list(expanded),
-                                         "cluster-member assemblies"),
-            workdir, threads=args.threads, batch_size=batch,
-            min_af=args.min_af, preset=args.skani_preset)
+        stage2 = []
+        if expanded:
+            log.info("stage 2: expanding clusters %s -> %d further assemblies",
+                     ", ".join(top), len(expanded))
+            stage2 = ani.compare(
+                query, assemblies.fetch(list(expanded),
+                                             "cluster-member assemblies"),
+                workdir, threads=args.threads, batch_size=batch,
+                min_af=args.min_af, preset=args.skani_preset)
 
     # 5. Combined ranking.
     ranked = analysis.rank([stage1, stage2], {**screened, **expanded},
@@ -302,9 +441,9 @@ def run(args: argparse.Namespace) -> str:
     # 6. Metadata and AST for the relatives and their whole clusters.
     relative_targets = {r.target_acc for r in relatives if r.target_acc}
     cluster_members = {i.target_acc: i.pds_acc for cluster in top
-                       for i in by_cluster.get(cluster, []) if i.target_acc}
+                       for i in group.by_cluster.get(cluster, []) if i.target_acc}
     collected = metadata.scan(
-        meta_path, collect=relative_targets | set(cluster_members))
+        group.meta_path, collect=relative_targets | set(cluster_members))
     rows = collected.rows
     ast_isolates = collected.ast_isolates
     log.info("metadata for %d isolates (%d relatives + cluster context)",
@@ -324,14 +463,17 @@ def run(args: argparse.Namespace) -> str:
 
     tree = None
     if relatives[0].pds_acc:
-        tree = pdftp.cluster_tree(session, args.group, relatives[0].pds_acc,
-                                  outdir)
+        cached = pdftp.cluster_tree(session, args.group, relatives[0].pds_acc,
+                                    cache)
+        if cached:
+            tree = _place(cached, outdir / report.PHYLO_DIR)
     svg = build_figure(relatives, query_elements, relative_elements, tree,
-                       outdir, group=args.group)
+                       outdir, group=args.group, metadata=rows)
 
     # 7. Report.
     results = report.Results(
-        query=args.query, group=args.group, run=pdg, coverage=coverage,
+        query=query, group=args.group, run=group.run,
+        coverage=group.coverage,
         relatives=relatives, ranked=ranked, expanded_clusters=top,
         metadata=rows, query_elements=query_elements,
         relative_elements=relative_elements, element_types=types,
@@ -339,6 +481,60 @@ def run(args: argparse.Namespace) -> str:
         cluster_of=cluster_members, cluster_isolates=len(cluster_members),
         ast_isolates=ast_isolates, tree=tree, figure=svg)
     return report.write(results, outdir)
+
+
+
+
+def _outdir_for(args: argparse.Namespace, query: Path, batch: bool) -> Path:
+    """Where one query's results go.
+
+    With an explicit --outdir a batch gets one subdirectory per query, named
+    after it; a single query uses --outdir as given.
+    """
+    if args.outdir is None:
+        return default_outdir(query)
+    return args.outdir / query_stem(query) if batch else args.outdir
+
+
+def run(args: argparse.Namespace) -> str:
+    """Execute the pipeline for every query and return the reports."""
+    if not args.group:
+        raise ClusteauError("--group is required")
+    queries = resolve_queries(args)
+
+    types = _element_types(args.element_types)
+    session = make_session()
+    cache = args.cache
+    cache.mkdir(parents=True, exist_ok=True)
+
+    batch = len(queries) > 1
+    if batch:
+        log.info("%d query genomes against %s; the group is screened once",
+                 len(queries), args.group)
+    group = prepare_group(args, session, cache)
+
+    reports, failed = [], []
+    for index, query in enumerate(queries, start=1):
+        if batch:
+            log.info("[%d/%d] %s", index, len(queries), query.name)
+        outdir = _outdir_for(args, query, batch)
+        try:
+            reports.append(analyse_query(
+                query, outdir, group, args=args, session=session,
+                cache=cache, types=types))
+        except ClusteauError as exc:
+            # One unusable genome must not lose the rest of the batch.
+            if not batch:
+                raise
+            log.error("%s: %s", query.name, exc)
+            failed.append(query.name)
+
+    if failed:
+        log.warning("%d of %d queries failed: %s", len(failed), len(queries),
+                    ", ".join(failed))
+    if not reports:
+        raise ClusteauError("no query produced a result")
+    return ("\n" + "-" * 76 + "\n\n").join(reports)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -354,9 +550,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.list_groups:
             print("\n".join(pdftp.list_groups(session)))
             return 0
-        if not args.query or not args.group:
+        if not (args.query or args.query_list) or not args.group:
             parser.print_usage(sys.stderr)
-            raise ClusteauError("--query and --group are required")
+            raise ClusteauError(
+                "--group and one of --query / --query-list are required")
         print(run(args))
         return 0
     except ClusteauError as exc:
