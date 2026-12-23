@@ -2,8 +2,6 @@
 
 <img src="docs/logo.webp" width="170" align="right">
 
-*It finds the cluster. Eventually.*
-
 [![CI](https://github.com/maguire-lab/inspector-clusteau/actions/workflows/ci.yml/badge.svg)](https://github.com/maguire-lab/inspector-clusteau/actions/workflows/ci.yml)
 
 Find the closest **NCBI Pathogen Detection** relatives of a local query genome,
@@ -193,6 +191,12 @@ phylogeny.png           SNP tree of the relatives with the query grafted in,
                         isolation_source / host_disease PD has filled in
                         for most of them. White background, seaborn's
                         colourblind palette, no DejaVu
+phylogeny_changes.png   the same figure holding only the elements that
+                        differ from the query: gains, losses, partially
+                        shared genes and MGE-context changes. Elements the
+                        query and every relative carry are dropped, since
+                        they are background rather than a finding. Written
+                        only when some, but not all, elements differ
 amr/
   amr_matrix.tsv        element x genome presence/absence (0/1)
   query_amrfinder.tsv   raw AMRFinderPlus output for the query
@@ -209,6 +213,7 @@ contigs/                --mge only; written only when there is something
                         relative has
 phylogeny/
   phylogeny.svg         the figure as vector, for editing
+  phylogeny_changes.svg the differences-only figure as vector
   phylogeny.nwk         the pruned tree in Newick, for iTOL / ggtree / FigTree
   PDS*.tar.gz           PD's newick tree, VCF and SNP data for the cluster
 ```
