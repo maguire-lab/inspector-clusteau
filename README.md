@@ -28,7 +28,7 @@ and the NCBI datasets API:
 4. Annotate the query genome for AMR genes with a local AMRFinderPlus.
 5. Place the query on the phylogeny, then summarise the relatives' contextual
    data and the resistome differences between them and the query.
-6. Generate a phylogeny figure that captures those comparisons. AMR gene gain/loss/inconclusive are annotated next to the tree. AMR genes are grouped so a contig's genes sit together, ordered along the contig in whichever genome carries most of them (the query wins ties).
+6. Generate a phylogeny figure that captures those comparisons. AMR gene gain/loss/inconclusive are annotated next to the tree. AMR genes are grouped so a contig's genes sit together, ordered along the contig in whichever genome carries most of them (the query wins ties), and genes sharing a contig in a genome are joined by a bar.
 
 Several queries can share one run (`--query a.fna b.fna`, or
 `--query-list`). Step 1 is done once for the whole batch; the rest

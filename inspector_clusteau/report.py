@@ -512,6 +512,8 @@ def _files(r: Results, out: list[str]) -> None:
         top.append("mge_comparison.tsv")
     if r.figure:
         top.append("phylogeny.png")
+        if (r.outdir / "phylogeny_changes.png").exists():
+            top.append("phylogeny_changes.png")
 
     nested = [f"{AMR_DIR}/amr_matrix.tsv", f"{AMR_DIR}/query_amrfinder.tsv"]
     if r.core_elements:
@@ -524,6 +526,8 @@ def _files(r: Results, out: list[str]) -> None:
                    if (r.outdir / CONTIG_DIR / name).exists()]
     if r.figure:
         nested += [f"{PHYLO_DIR}/phylogeny.svg", f"{PHYLO_DIR}/phylogeny.nwk"]
+        if (r.outdir / PHYLO_DIR / "phylogeny_changes.svg").exists():
+            nested.append(f"{PHYLO_DIR}/phylogeny_changes.svg")
     if r.tree:
         nested.append(f"{PHYLO_DIR}/{r.tree.name}")
 

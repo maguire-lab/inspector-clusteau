@@ -333,11 +333,17 @@ def _render(tree: Tree, annotations: Mapping[str, TipAnnotation],
             linewidth=0.0,
             label="absent, but the assembly is\nfragmented: inconclusive"))
 
+    # Only the states this figure actually uses: on a differences-only
+    # panel there may be no shared cell to explain.
+    shown = {state for row in matrix for state in row}
+    states = [(_QUERY_I, _QUERY, "carried by the query"),
+              (_SHARED_I, _SHARED, "shared with the query"),
+              (_GAINED_I, _GAINED, "absent from the query"),
+              (_ABSENT_I, _ABSENT, "absent")]
+
     fig.legend(handles=[
-        Patch(facecolor=_QUERY, label="carried by the query"),
-        Patch(facecolor=_SHARED, label="shared with the query"),
-        Patch(facecolor=_GAINED, label="absent from the query"),
-        Patch(facecolor=_ABSENT, label="absent"),
+        *(Patch(facecolor=colour, label=text)
+          for state, colour, text in states if state in shown),
         *unsure_legend,
         Line2D([0], [0], marker="o", color=_QUERY, linestyle="",
                label="query, placed by ANI"),

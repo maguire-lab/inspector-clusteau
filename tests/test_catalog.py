@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from inspector_clusteau import amr, catalog
-from inspector_clusteau.cli import _relative_genotypes
+from inspector_clusteau.cli import _relative_genotypes, differing_columns
 from inspector_clusteau.models import AmrElement
 
 KNOWN = {"qacE": "BIOCIDE", "qac": "BIOCIDE", "qacC": "BIOCIDE",
@@ -110,3 +110,40 @@ class TestRelativeGenotypes:
     def test_amr_is_unaffected_by_a_missing_catalogue(self):
         found = _relative_genotypes(ROW, ["AMR"], {})
         assert set(found) == {"blaOXA-61", "tet(O)"}
+
+
+VERDICTS = {"blaOXA-61": "shared_all",
+            "tet(O)": "relative_only",
+            "qacG": "query_unique",
+            "aadA2": "shared_some",
+            "sul1": "absent_from_query_universal_in_relatives"}
+
+
+class TestDifferingColumns:
+    """Which elements belong on the differences-only figure."""
+
+
+    def test_a_gene_everyone_carries_is_dropped(self):
+        assert "blaOXA-61" not in differing_columns(
+            list(VERDICTS), VERDICTS)
+
+    def test_gains_and_losses_are_kept(self):
+        kept = differing_columns(list(VERDICTS), VERDICTS)
+        assert set(kept) == {"tet(O)", "qacG", "aadA2", "sul1"}
+
+    def test_column_order_is_preserved(self):
+        cols = ["sul1", "blaOXA-61", "tet(O)"]
+        assert differing_columns(cols, VERDICTS) == ["sul1", "tet(O)"]
+
+    def test_a_context_change_keeps_an_otherwise_shared_gene(self):
+        # Same presence everywhere, but it has moved: still a finding.
+        kept = differing_columns(["blaOXA-61"], VERDICTS,
+                                 context_changed={"blaOXA-61"})
+        assert kept == ["blaOXA-61"]
+
+    def test_an_unknown_symbol_is_kept(self):
+        # No verdict is not the same as "shared by all".
+        assert differing_columns(["mystery"], VERDICTS) == ["mystery"]
+
+    def test_everything_shared_leaves_nothing(self):
+        assert differing_columns(["blaOXA-61"], VERDICTS) == []

@@ -262,6 +262,21 @@ def _tip_detail(row: Mapping[str, str], context: str | None) -> str:
     return " \u00b7 ".join(parts)
 
 
+def differing_columns(columns: Sequence[str],
+                      verdicts: Mapping[str, str],
+                      context_changed: set[str] | None = None) -> list[str]:
+    """The elements that say something about this query, in column order.
+
+    Everything but `shared_all`: an element the query and every relative
+    carry is part of the background, not a finding. An element whose
+    mobile-element context differs is kept even when every genome carries
+    it, since that is a change in the query too.
+    """
+    changed = context_changed or set()
+    return [s for s in columns
+            if verdicts.get(s) != "shared_all" or s in changed]
+
+
 def build_figure(
         relatives: Sequence[models.Relative],
         query_elements: Mapping[str, object],
@@ -277,6 +292,7 @@ def build_figure(
         column_order: Sequence[str] | None = None,
         fragmented: Mapping[str, str] | None = None,
         query_caveat: str = "",
+        context_changed: set[str] | None = None,
 ) -> Path | None:
     """Prune the cluster SNP tree to the relatives, graft the query, annotate.
 
@@ -342,17 +358,37 @@ def build_figure(
                  "omitted", len(missing), len(relatives), placed[0].pds_acc)
 
     nested = outdir / report.PHYLO_DIR
-    figure.render(
-        pruned, annotations, columns, verdict_of, nested / "phylogeny.svg",
-        png=outdir / "phylogeny.png",
-        title=f"{group} cluster {placed[0].pds_acc}",
-        mobile=mobile or None, mobile_window=mobile_window,
-        contigs=contigs or None,
-        fragmented={figure.QUERY_LABEL: query_caveat,
-                    **{r.target_acc: (fragmented or {}).get(r.target_acc, "")
-                       for r in placed}},
-        inconclusive=unsure_of)
+    frag_of = {figure.QUERY_LABEL: query_caveat,
+               **{r.target_acc: (fragmented or {}).get(r.target_acc, "")
+                  for r in placed}}
+
+    def draw(cols: Sequence[str], stem: str, suffix: str = "") -> Path:
+        figure.render(
+            pruned, annotations, cols, verdict_of, nested / f"{stem}.svg",
+            png=outdir / f"{stem}.png",
+            title=f"{group} cluster {placed[0].pds_acc}{suffix}",
+            mobile=mobile or None, mobile_window=mobile_window,
+            contigs=contigs or None, fragmented=frag_of,
+            inconclusive=unsure_of)
+        return outdir / f"{stem}.png"
+
+    draw(columns, "phylogeny")
     phylo.write_newick(pruned, nested / "phylogeny.nwk")
+
+    # A second figure holding only what differs from the query: elements the
+    # query and every relative share say nothing about this isolate, and on
+    # a wide panel they crowd out the few columns that do.
+    differing = differing_columns(columns, verdict_of, context_changed)
+    if not differing:
+        log.info("figure: no element differs from the query, so there is no "
+                 "differences-only figure")
+    elif len(differing) == len(columns):
+        log.info("figure: every element differs from the query, so the "
+                 "differences-only figure would repeat phylogeny.png")
+    else:
+        draw(differing, "phylogeny_changes", " \u2014 differences only")
+        log.info("figure: wrote a differences-only figure with %d of %d "
+                 "element(s)", len(differing), len(columns))
     return outdir / "phylogeny.png"
 
 def query_stem(query: Path) -> str:
@@ -625,7 +661,9 @@ def analyse_query(query: Path, outdir: Path, group: GroupData, *,
                        # --show-all asserts every finding, so nothing on
                        # the figure is hedged either.
                        fragmented={} if args.show_all else frag_by_target,
-                       query_caveat="" if args.show_all else query_caveat)
+                       query_caveat="" if args.show_all else query_caveat,
+                       context_changed={d.symbol for d in mge_diffs
+                                        if d.verdict != "same"})
 
     if args.mge and mge_genomes.get("query"):
         _export_contigs(query, outdir, genomes=mge_genomes,

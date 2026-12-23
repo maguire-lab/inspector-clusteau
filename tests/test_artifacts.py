@@ -116,3 +116,4 @@ class TestSummary:
         artifacts.cached_run(tmp_path, "tool", "k", ".tsv", produce)
         artifacts.cached_run(tmp_path, "tool", "other", ".tsv", produce)
         assert artifacts.summary() == "tool 1/3"
+
