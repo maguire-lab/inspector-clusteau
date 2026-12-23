@@ -61,6 +61,41 @@ SUBFAMILIES: dict[str, tuple[str, str]] = {
     "Casposons": ("cas1", "Casposon"),
 }
 
+#: The MGE types proMGE associates with each recombinase subfamily.
+#:
+#: Some subfamilies serve more than one type, and proMGE tells those apart
+#: by what sits beside the recombinase: phage from phage-like by whether
+#: phage structural genes are in the neighbourhood, conjugative elements
+#: from mobility islands by whether conjugation machinery is. This tool
+#: looks for neither, so where proMGE would decide it reports both
+#: possibilities rather than picking one. `mge_class` keeps the first,
+#: which is what comparisons between genomes are made on.
+SUBFAMILY_TYPES: dict[str, tuple[str, ...]] = {
+    "huh_y1": ("IS_Tn",),
+    "huh_y2": ("IS_Tn",),
+    "ser_tn": ("IS_Tn",),
+    "ser_ce": ("Conjugative_element", "Mobility_island"),
+    "ser_lsr": ("Phage", "Phage_like"),
+    "cas1": ("Casposon",),
+}
+
+#: proMGE's category for recombinases that do a job for the host rather
+#: than move an element: "Recombinase subfamily protein (Xer-like)
+#: associated with host cellular function". These are not mobile-element
+#: evidence, so hits assigned to it are dropped rather than reported.
+CELLULAR = "Cellular"
+
+
+def mge_types(subfamily: str) -> tuple[str, ...]:
+    """The MGE types proMGE associates with a recombinase subfamily."""
+    return SUBFAMILY_TYPES.get(subfamily, ())
+
+
+def is_cellular(subfamily: str) -> bool:
+    """Whether this subfamily is a host function rather than an element."""
+    types = mge_types(subfamily)
+    return bool(types) and all(t == CELLULAR for t in types)
+
 #: Relaxases and conjugative-element recombinases are the mobility genes a
 #: plasmid is expected to carry; a transposase says nothing about replicon.
 _PLASMID_MARKERS = frozenset({"huh_y1", "huh_y2", "ser_ce"})
@@ -220,6 +255,10 @@ def search(faa: Path, prof: Profiles, workdir: Path,
         if score < prof.cutoffs.get(model, float("inf")):
             continue
         subfamily, mge_class = SUBFAMILIES.get(model, (model, "Unclassified"))
+        if is_cellular(subfamily):
+            # A host recombinase, not an element: proMGE classes these
+            # apart from MGEs and they are no evidence of mobility.
+            continue
         contig, start, stop = coords.get(protein, ("", 0, 0))
         # One protein can clear more than one profile; keep its best.
         if protein in hits and hits[protein].score >= score:
@@ -323,6 +362,7 @@ def contexts(genome: GenomeMge, elements: Iterable[AmrElement],
             replicon=replicon.kind if replicon else "unplaced",
             mge_class=nearest.mge_class if nearest else "none",
             subfamily=nearest.subfamily if nearest else "",
+            recombinase=nearest.protein if nearest else "",
             distance=distance, start=element.start,
             near_edge=nearest is None and length > 0 and edge < window))
     return sorted(found, key=lambda c: c.symbol)
@@ -368,6 +408,11 @@ class ContextDiff:
 
 def _plasmid(context: MgeContext) -> bool:
     return context.replicon in ("plasmid", "plasmid-like")
+
+
+def association(context: MgeContext) -> tuple[bool, str]:
+    """The element a gene is associated with, as comparisons judge it."""
+    return _axis(context)
 
 
 def _axis(context: MgeContext) -> tuple[bool, str]:

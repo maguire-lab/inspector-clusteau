@@ -271,6 +271,10 @@ We implement an optional and relatively crude MGE analysis.
 This annotates query and relative genomes using the proMGE recombinase HMM hits and flags any AMR gene within
 10kbp (default) of that recombinase. This analysis does also require running AMRFinderPlus on relatives as the exact coordinates are required (although these are cached between runs and in theory could just be recovered from NCBI PD's BigQuery). 
 
+The report lists each recombinase subfamily found and the MGE types proMGE associates with it. Some subfamilies serve more than one: proMGE separates phage from phage-like, and conjugative elements from mobility islands, by the genes flanking the recombinase (phage structural genes, conjugation machinery), which we don't look for. So both possibilities are reported (`Phage or Phage_like`, `Conjugative_element or Mobility_island`) rather than asserting one. Recombinases proMGE classes as `Cellular` (Xer-like, a host function rather than an element) are dropped.
+
+The report also groups the query's AMR genes into potential MGEs — one recombinase and the genes within the window of it — naming the genes in each and saying how many relatives are inferred to carry the same association (the same genes, by the same kind of recombinase, on the same kind of replicon). A relative too fragmented to place a gene on a replicon is counted as `cannot tell` rather than as lacking it. This is inference from co-occurrence: no element boundary is resolved, so it says the pieces sit together, not that they are one element.
+
 ## Caveats
 
 - ANI saturates within an outbreak cluster. As skani reports ANI to 2

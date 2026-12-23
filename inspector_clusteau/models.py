@@ -132,6 +132,9 @@ class MgeContext:
     mge_class: str
     subfamily: str
     distance: int
+    #: The nearest recombinase's protein id, so genes sharing one element
+    #: can be grouped. Empty when no recombinase is in range.
+    recombinase: str = ""
     #: Where the gene starts on its contig, for ordering co-located genes.
     start: int = 0
     #: No recombinase was found, but the gene lies close enough to a contig

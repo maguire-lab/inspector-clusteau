@@ -69,6 +69,9 @@ class Results:
         default_factory=dict)
     mge_genomes: Mapping[str, GenomeMge] = field(default_factory=dict)
     mge_window: int = 0
+    #: Why each MGE-annotated genome cannot be argued from by absence,
+    #: keyed as mge_contexts is (assembly accession, and "query").
+    mge_fragmented: Mapping[str, str] = field(default_factory=dict)
     #: Relative target accession -> why its assembly cannot support an
     #: argument from absence. Empty string for one that can.
     fragmented: Mapping[str, str] = field(default_factory=dict)
@@ -397,10 +400,13 @@ def _write_mge(r: Results, outdir: Path) -> None:
                for c in sorted(found.values(), key=lambda c: c.symbol)])
     write_tsv(nested / "recombinases.tsv",
               ("genome", "protein", "contig", "start", "stop", "subfamily",
-               "mge_class", "profile", "score"),
+               "mge_class", "mge_types", "profile", "score"),
               [{"genome": g.accession, "protein": h.protein,
                 "contig": h.contig, "start": h.start, "stop": h.stop,
                 "subfamily": h.subfamily, "mge_class": h.mge_class,
+                # Every type this subfamily could belong to, not just the
+                # one the comparison keys on.
+                "mge_types": "|".join(mge.mge_types(h.subfamily)),
                 "profile": h.model, "score": f"{h.score:.1f}"}
                for g in r.mge_genomes.values() for h in g.recombinases])
     write_tsv(nested / "replicons.tsv",
@@ -410,6 +416,120 @@ def _write_mge(r: Results, outdir: Path) -> None:
                for g in r.mge_genomes.values()
                for p in g.replicons.values()
                if p.kind != "unplaced"])
+
+
+def _recombinase_types(r: Results, out: list[str]) -> None:
+    """Which MGE types each recombinase subfamily found points to.
+
+    proMGE maps a subfamily to one MGE type or, where the recombinase
+    serves several, to the set it could belong to; it separates those by
+    the genes flanking the recombinase, which this tool does not look for.
+    Reporting the set keeps the ambiguity visible instead of asserting one.
+    """
+    found: Counter[str] = Counter()
+    in_query: Counter[str] = Counter()
+    for name, genome in r.mge_genomes.items():
+        for hit in genome.recombinases:
+            found[hit.subfamily] += 1
+            if name == "query":
+                in_query[hit.subfamily] += 1
+    if not found:
+        return
+
+    out.append("")
+    out.append("  recombinase subfamilies found, and the MGE types proMGE "
+               "associates with each")
+    width = max(len(s) for s in found)
+    for subfamily, total in found.most_common():
+        types = mge.mge_types(subfamily)
+        shown = " or ".join(types) if types else "unclassified"
+        here = f", {in_query[subfamily]} in the query" if in_query[subfamily] \
+            else ""
+        out.append(f"    {subfamily:<{width}}  {shown}"
+                   f"  ({total} hit{'s' if total != 1 else ''}{here})")
+    if any(len(mge.mge_types(s)) > 1 for s in found):
+        out.append("    \"or\" means proMGE separates those types by the "
+                   "genes flanking the")
+        out.append("    recombinase (phage structural genes, conjugation "
+                   "machinery), which")
+        out.append("    this tool does not look for.")
+
+
+def _potential_mges(r: Results, out: list[str]) -> None:
+    """The query's AMR genes grouped by the element they sit on.
+
+    One group is one recombinase and the AMR genes within the window of
+    it: the smallest thing this evidence can call a potential MGE. For
+    each, whether a relative is inferred to carry the same association --
+    the same genes, by the same kind of recombinase, on the same kind of
+    replicon. Inference, not observation: no element boundary is resolved,
+    so this says the pieces co-occur, not that they are one element.
+    """
+    query = r.mge_contexts.get("query", {})
+    groups: dict[tuple[str, str], list[MgeContext]] = {}
+    for context in query.values():
+        if not context.recombinase:
+            continue
+        groups.setdefault((context.contig, context.recombinase),
+                          []).append(context)
+    if not groups:
+        out.append("")
+        out.append("  no query AMR gene sits within the window of a "
+                   "recombinase, so no potential MGE is proposed")
+        return
+
+    relatives = [name for name in r.mge_contexts if name != "query"]
+    out.append("")
+    out.append(f"  potential MGEs in the query ({len(groups)}), and whether "
+               f"the {len(relatives)} annotated")
+    out.append("  relatives are inferred to carry the same association")
+
+    for (contig, protein), found in sorted(
+            groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        genes = sorted(c.symbol for c in found)
+        first = found[0]
+        types = mge.mge_types(first.subfamily)
+        shown = " or ".join(types) if types else first.mge_class
+        out.append("")
+        out.append(f"    {first.replicon} {contig}, {first.subfamily} "
+                   f"recombinase {protein}")
+        out.append(f"      type        {shown}")
+        out.append(f"      AMR genes   {', '.join(genes)}")
+
+        same, partial, absent, unsure = [], [], [], []
+        for name in relatives:
+            theirs = r.mge_contexts.get(name, {})
+            with_same = [g for g in genes
+                         if g in theirs
+                         and theirs[g].recombinase
+                         and mge.association(theirs[g])
+                         == mge.association(first)]
+            if len(with_same) == len(genes):
+                same.append(name)          # a presence; always trustworthy
+            elif r.mge_fragmented.get(name) and not r.show_all:
+                # Its contigs are too short to place a gene on a replicon
+                # or to show what flanks it, so a missing association here
+                # is as likely to be a gap in the assembly as a real
+                # difference.
+                unsure.append(name)
+            elif with_same:
+                partial.append((name, with_same))
+            else:
+                absent.append(name)
+        settled = len(relatives) - len(unsure)
+        out.append(f"      relatives   {len(same)}/{settled} with the same "
+                   f"association"
+                   + (f", {len(unsure)} too fragmented to tell"
+                      if unsure else ""))
+        if same:
+            out.append(f"        same      {', '.join(sorted(same))}")
+        for name, with_same in sorted(partial):
+            out.append(f"        partial   {name}: "
+                       f"{', '.join(sorted(with_same))} only")
+        if absent:
+            out.append(f"        neither   {', '.join(sorted(absent))}")
+        if unsure:
+            out.append(f"        cannot tell {', '.join(sorted(unsure))}")
 
 
 def _mobile(r: Results, out: list[str]) -> None:
@@ -423,6 +543,9 @@ def _mobile(r: Results, out: list[str]) -> None:
                f"{r.mge_window:,} bp window)")
     out.append(f"  {hits} recombinase hits across the query and {annotated} "
                f"relatives")
+
+    _recombinase_types(r, out)
+    _potential_mges(r, out)
 
     changed = [d for d in r.mge_diffs if d.verdict == "different"]
     only = [d for d in r.mge_diffs if d.verdict == "query only"]

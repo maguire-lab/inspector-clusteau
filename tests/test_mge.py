@@ -436,3 +436,96 @@ class TestOrderColumns:
         ctx = {"G": {"ghost": located("ghost", "c1", 1),
                      "a": located("a", "c1", 2)}}
         assert mge.order_columns(cols, ctx) == ["a"]
+
+
+class TestMgeTypes:
+    """proMGE's recombinase subfamily -> MGE type associations."""
+
+    def test_a_single_type_subfamily(self):
+        assert mge.mge_types("ser_tn") == ("IS_Tn",)
+
+    def test_a_shared_subfamily_keeps_both_possibilities(self):
+        # proMGE separates CE from mobility island by conjugation
+        # machinery in the neighbourhood, which this tool does not seek.
+        assert mge.mge_types("ser_ce") == ("Conjugative_element",
+                                           "Mobility_island")
+        assert mge.mge_types("ser_lsr") == ("Phage", "Phage_like")
+
+    def test_the_comparison_class_is_the_first_type(self):
+        # SUBFAMILIES carries the class that genome comparisons key on; it
+        # must be one of the types the subfamily is associated with.
+        for subfamily, mge_class in mge.SUBFAMILIES.values():
+            types = mge.mge_types(subfamily)
+            assert types, f"{subfamily} has no MGE types"
+            assert mge_class == types[0]
+
+    def test_an_unknown_subfamily_has_no_types(self):
+        assert mge.mge_types("not_a_subfamily") == ()
+
+
+class TestCellular:
+    """Host recombinases are not mobile-element evidence."""
+
+    def test_none_of_the_shipped_profiles_is_cellular(self):
+        for subfamily, _ in mge.SUBFAMILIES.values():
+            assert not mge.is_cellular(subfamily)
+
+    def test_a_cellular_subfamily_is_recognised(self, monkeypatch):
+        monkeypatch.setitem(mge.SUBFAMILY_TYPES, "xer", (mge.CELLULAR,))
+        assert mge.is_cellular("xer")
+
+    def test_an_unknown_subfamily_is_not_called_cellular(self):
+        # No information is not the same as "host function".
+        assert not mge.is_cellular("not_a_subfamily")
+
+
+class TestRecombinaseIdentity:
+    """Genes on one element are grouped by the recombinase beside them."""
+
+    def _hit(self, protein, contig, start):
+        return Recombinase(protein=protein, contig=contig, start=start,
+                           stop=start + 300, model="c2_n1ser",
+                           subfamily="ser_ce",
+                           mge_class="Conjugative_element", score=200.0)
+
+    def _element(self, symbol, contig, start):
+        return AmrElement(symbol=symbol, contig=contig, start=start,
+                          stop=start + 800)
+
+    def test_the_nearest_recombinase_is_recorded(self):
+        genome = GenomeMge(
+            accession="G", recombinases=[self._hit("p1", "c1", 1_000)],
+            replicons={"c1": Replicon(name="c1", length=200_000,
+                                      kind="plasmid", basis="defline")})
+        found = mge.contexts(genome, [self._element("blaKPC-2", "c1", 3_000)])
+        assert found[0].recombinase == "p1"
+
+    def test_genes_beside_different_recombinases_group_apart(self):
+        genome = GenomeMge(
+            accession="G",
+            recombinases=[self._hit("p1", "c1", 1_000),
+                          self._hit("p2", "c1", 90_000)],
+            replicons={"c1": Replicon(name="c1", length=200_000,
+                                      kind="plasmid", basis="defline")})
+        found = mge.contexts(genome, [self._element("a", "c1", 3_000),
+                                      self._element("b", "c1", 4_000),
+                                      self._element("c", "c1", 92_000)])
+        by_symbol = {c.symbol: c.recombinase for c in found}
+        assert by_symbol["a"] == by_symbol["b"] == "p1"
+        assert by_symbol["c"] == "p2"
+
+    def test_no_recombinase_in_range_leaves_it_empty(self):
+        genome = GenomeMge(
+            accession="G", recombinases=[self._hit("p1", "c1", 1_000)],
+            replicons={"c1": Replicon(name="c1", length=500_000,
+                                      kind="plasmid", basis="defline")})
+        found = mge.contexts(genome, [self._element("far", "c1", 400_000)])
+        assert found[0].recombinase == ""
+
+    def test_association_is_plasmid_and_class(self):
+        genome = GenomeMge(
+            accession="G", recombinases=[self._hit("p1", "c1", 1_000)],
+            replicons={"c1": Replicon(name="c1", length=200_000,
+                                      kind="plasmid", basis="defline")})
+        found = mge.contexts(genome, [self._element("a", "c1", 3_000)])
+        assert mge.association(found[0]) == (True, "Conjugative_element")
