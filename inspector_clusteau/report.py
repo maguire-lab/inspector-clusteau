@@ -47,15 +47,20 @@ class Results:
 
     query: Path
     group: str
-    run: str
-    coverage: Coverage
-    relatives: Sequence[Relative]
-    ranked: Sequence[Relative]
-    expanded_clusters: Sequence[str]
     metadata: Mapping[str, Mapping[str, str]]
     query_elements: Mapping[str, AmrElement]
     relative_elements: Mapping[str, Mapping[str, str]]
     element_types: Sequence[str]
+    relatives: Sequence[Relative] = ()
+    #: Which database the relatives came from, named in the report header.
+    source: str = "NCBI Pathogen Detection"
+    #: PD only: the run, the screen's coverage of the group, the ranked
+    #: list and the clusters stage 2 expanded. AllTheBacteria has no
+    #: clusters and no two-stage screen, so these stay empty there.
+    run: str = ""
+    coverage: Coverage | None = None
+    ranked: Sequence[Relative] = ()
+    expanded_clusters: Sequence[str] = ()
     relative_ast: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
     cluster_ast: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
     cluster_of: Mapping[str, str] = field(default_factory=dict)
@@ -264,14 +269,19 @@ def _field(label: str, value: str, out: list[str], indent: int = 10) -> None:
 
 def _overview(r: Results, out: list[str]) -> None:
     c = r.coverage
-    screened = (f"{c.clusters_screened}/{c.clusters_available} clusters "
-                f"({_pct(c.pct_clusters)}%), "
-                f"{c.isolates_in_screened_clusters}/{c.isolates_available} "
-                f"isolates ({_pct(c.pct_isolates)}%)")
-    if c.clusters_screened >= c.clusters_available:
-        screened += " - every cluster in the group"
+    screened = ""
+    if c is not None:
+        screened = (f"{c.clusters_screened}/{c.clusters_available} clusters "
+                    f"({_pct(c.pct_clusters)}%), "
+                    f"{c.isolates_in_screened_clusters}/"
+                    f"{c.isolates_available} "
+                    f"isolates ({_pct(c.pct_isolates)}%)")
+        if c.clusters_screened >= c.clusters_available:
+            screened += " - every cluster in the group"
     _field("query", str(r.query), out)
-    _field("group", f"{r.group} (PD run {r.run})", out)
+    _field("source", r.source, out)
+    # PD names an organism group and a run; ATB searches everything at once.
+    _field("group", f"{r.group} (PD run {r.run})" if r.run else r.group, out)
     _field("elements", r.types_label, out)
     _field("screened", screened, out)
     _field("expanded", ", ".join(r.expanded_clusters), out)
@@ -280,12 +290,17 @@ def _overview(r: Results, out: list[str]) -> None:
 def _relatives(r: Results, rows: Sequence[Mapping[str, object]],
                out: list[str]) -> None:
     out.append("")
-    out.append(f"relatives ({len(rows)} of {len(r.ranked)} aligned)")
+    aligned = f" of {len(r.ranked)} aligned" if r.ranked else ""
+    out.append(f"relatives ({len(rows)}{aligned})")
+    # ATB ranks by sketch ANI and reports no alignment fraction, so the
+    # column is shown only when something filled it in.
+    has_af = any(float(row["AF_query"] or 0) for row in rows)
     for rank, row in enumerate(rows, start=1):
         ast = " AST" if row["has_ast"] else ""
+        af = f" AF {row['AF_query']}" if has_af else ""
         out.append(
             f"  {rank:>2} {row['asm_acc']:<17} {row['PDS_acc']:<18} "
-            f"ANI {row['ANI']} AF {row['AF_query']}  "
+            f"ANI {row['ANI']}{af}  "
             f"{row['n_amr_elements']} AMR, {row['shared_with_query']} shared, "
             f"J {row['jaccard']}{ast}")
 

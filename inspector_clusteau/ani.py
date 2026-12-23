@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import logging
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 
 from inspector_clusteau.errors import ExternalToolError
@@ -103,3 +104,58 @@ def _run_batch(query: Path, references: dict[str, Path], workdir: Path,
                 ref_name=row.get("Ref_name", ""),
             ))
     return hits
+
+
+def triangle(genomes: Mapping[str, Path], workdir: Path, *,
+             threads: int = 3) -> tuple[list[str], list[list[float]]]:
+    """All-against-all ANI distances, as a lower-triangular matrix.
+
+    AllTheBacteria publishes no per-cluster tree, so the figure's tree has
+    to be built from the genomes themselves. skani is already here for the
+    PD screen, and `--distance` gives 100 - ANI, which is what a distance
+    method wants. Returns the names in matrix order and the triangle,
+    row i holding i + 1 values with 0.0 on the diagonal.
+    """
+    workdir.mkdir(parents=True, exist_ok=True)
+    listing = workdir / "triangle_input.txt"
+    order = list(genomes)
+    # skani labels rows by file path, so keep a way back to the name.
+    by_path = {str(genomes[name].resolve()): name for name in order}
+    listing.write_text("".join(f"{path}\n" for path in by_path))
+
+    out = workdir / "triangle.txt"
+    cmd = ["skani", "triangle", "-l", str(listing), "-o", str(out),
+           "--distance", "-t", str(threads)]
+    log.info("skani: all-against-all over %d genomes, for the tree",
+             len(order))
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              check=False)
+    except FileNotFoundError as exc:
+        raise ExternalToolError(
+            "skani not found on PATH; `pixi install` provides it") from exc
+    if proc.returncode != 0:
+        raise ExternalToolError(
+            f"skani triangle failed:\n{proc.stderr.strip()}")
+    return _read_triangle(out, by_path)
+
+
+def _read_triangle(path: Path,
+                   by_path: Mapping[str, str],
+                   ) -> tuple[list[str], list[list[float]]]:
+    """Parse skani's lower-triangular output into names and rows."""
+    lines = [line for line in path.read_text().splitlines() if line.strip()]
+    if not lines:
+        return [], []
+    names: list[str] = []
+    rows: list[list[float]] = []
+    # The first line is the genome count; every later line is a label then
+    # that row's distances.
+    for line in lines[1:]:
+        fields = line.split("\t")
+        label = fields[0].strip()
+        names.append(by_path.get(label, Path(label).name))
+        values = [float(v) if v not in ("", "NA") else 100.0
+                  for v in fields[1:]]
+        rows.append([*values, 0.0])      # the diagonal skani leaves out
+    return names, rows

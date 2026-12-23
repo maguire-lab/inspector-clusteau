@@ -275,6 +275,40 @@ The report lists each recombinase subfamily found and the MGE types proMGE assoc
 
 The report also groups the query's AMR genes into potential MGEs — one recombinase and the genes within the window of it — naming the genes in each and saying how many relatives are inferred to carry the same association (the same genes, by the same kind of recombinase, on the same kind of replicon). A relative too fragmented to place a gene on a replicon is counted as `cannot tell` rather than as lacking it. This is inference from co-occurrence: no element boundary is resolved, so it says the pieces sit together, not that they are one element.
 
+## AllTheBacteria instead of PD (`--source atb`)
+
+`--source atb` swaps the database: relatives come from [AllTheBacteria](https://allthebacteria.org) (2,763,297 assemblies, all bacteria) via its sketch index, instead of from one NCBI Pathogen Detection organism group. `--group` is not needed and is ignored.
+
+Needs the [atb CLI](https://github.com/AllTheBacteria/atb-cli) (MIT, a single Go binary, not on conda):
+
+```bash
+go install github.com/allthebacteria/atb-cli/cmd/atb@latest
+clusteau --query genome.fna --source atb --mge
+```
+
+That is all: the first run downloads what it needs into `--cache` (about 300 MB of metadata tables and a 4.2 GB sketch index, under `<cache>/atb/data`), and later runs find it and do nothing. Each piece is checked separately, so an interrupted first run resumes rather than starting over. Deleting the cache really does reset it, because `--data-dir` keeps atb out of its own `~/.local/share`.
+
+Two tables, `run.parquet` and the ENA table, are fetched only when a query needs their columns, and atb names them when they are missing so the fetch follows what it asks for rather than a hardcoded list that goes stale each release. OSF serves them unreliably; if they cannot be had the run carries on without country, collection date and platform, which label the figure's tips but feed nothing in the comparison.
+
+`amrfinderplus.parquet` is never fetched. It is 1.2 GB that expands to ~35 GB of per-genus indexes, and it carries no coordinates, so `--mge` would have to call the genes again anyway. The relatives' assemblies are downloaded regardless, AMRFinderPlus takes about a second each and is cached, and running it here means the query and its relatives go through one AMRFinderPlus version and database — which PD cannot promise.
+
+What changes:
+
+| | `--source pd` | `--source atb` |
+|---|---|---|
+| scope | one organism group | every species at once |
+| finding relatives | two-stage skani screen over cluster representatives | one sketch-index search (`atb sketch query`) |
+| relatives' AMR | PD's `AMR_genotypes` column | AMRFinderPlus run locally, same version as the query |
+| tree | PD's SNP tree for the matched cluster | neighbour-joining on 100 − ANI, built here with skani |
+| tree scale | SNPs | ANI distance |
+| AST phenotypes | yes | **none** — ATB holds no phenotypic data, so that section is absent |
+| intrinsic-element hiding | prevalence across the group | **not applied** — no cheap per-species prevalence |
+| metadata | PD's rich epi fields | country, collection date, platform, MLST, sylph species |
+
+Everything else is the same: the AMR comparison and its verdicts, the fragmented-assembly hedging, the `--mge` analysis, the report sections and both figures.
+
+Two things to be aware of. The ATB tree is a **distance tree, not a phylogeny** — no model of evolution, branch lengths are percent nucleotide divergence — so it is a guide to who resembles whom, not a inferred history. And because the sketch index spans all bacteria, a query with no close relative will still return its ten nearest genomes, which may be a different species; check the `source` and species columns in the report.
+
 ## Caveats
 
 - ANI saturates within an outbreak cluster. As skani reports ANI to 2

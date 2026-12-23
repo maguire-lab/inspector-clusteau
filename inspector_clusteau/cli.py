@@ -22,6 +22,7 @@ from inspector_clusteau import (
     analysis,
     ani,
     artifacts,
+    atb,
     catalog,
     constants,
     figure,
@@ -176,6 +177,12 @@ def build_parser() -> argparse.ArgumentParser:
     group = parser.add_argument_group("modes")
     group.add_argument("--list-groups", action="store_true",
                        help="print the PD organism groups and exit")
+    group.add_argument("--source", choices=("pd", "atb"), default="pd",
+                       help="which database the relatives come from: pd, "
+                            "NCBI Pathogen Detection (needs --group), or "
+                            "atb, AllTheBacteria via its sketch index "
+                            "(searches every species at once, needs the "
+                            "atb CLI). Default: pd")
     group.add_argument("--element-types",
                        default=",".join(DEFAULT_ELEMENT_TYPES),
                        help=f"element types compared: comma-separated subset "
@@ -390,6 +397,262 @@ def build_figure(
         log.info("figure: wrote a differences-only figure with %d of %d "
                  "element(s)", len(differing), len(columns))
     return outdir / "phylogeny.png"
+
+# --- AllTheBacteria -------------------------------------------------------
+#
+# PD and ATB answer the same question from different material. PD has SNP
+# clusters, a tree per cluster and AST; ATB has 2.76M assemblies and a
+# sketch index. What follows is the ATB path: no two-stage screen (the
+# sketch index covers everything), a tree built here from ANI because ATB
+# publishes none per cluster, and no AST section because ATB holds none.
+
+
+def _atb_quality(hit: atb.Hit, row: Mapping[str, str]) -> quality.Quality:
+    """ATB's own assembly statistics, as the quality check wants them."""
+    def whole(name: str) -> int:
+        try:
+            return int(float(row.get(name) or 0))
+        except (TypeError, ValueError):
+            return 0
+    return quality.Quality(
+        accession=hit.sample, contigs=whole("number"),
+        n50=whole("N50") or hit.n50, length=whole("total_length"))
+
+
+def _atb_relative(hit: atb.Hit, row: Mapping[str, str]) -> models.Relative:
+    """One ATB hit in the shape the report and figure already understand."""
+    sample = hit.sample
+    return models.Relative(
+        isolate=models.Isolate(pds_acc="", target_acc=sample,
+                               biosample_acc=sample, asm_acc=sample),
+        ani=hit.ani, af_ref=0.0, af_query=0.0, stage="sketch",
+        ref_name=row.get("sylph_species", "") or hit.species)
+
+
+def _atb_meta(row: Mapping[str, str]) -> dict[str, str]:
+    """ATB metadata under the field names the report and figure read."""
+    date = row.get("collection_date", "")
+    return {
+        "collection_date": date,
+        "geo_loc_name": row.get("country", ""),
+        "scientific_name": (row.get("sylph_species", "")
+                            or row.get("scientific_name", "")),
+        "epi_type": "",
+        "isolation_source": "",
+        "host_disease": "",
+        "platform": row.get("instrument_platform", ""),
+        "mlst_st": row.get("mlst_st", ""),
+        "target_acc": row.get("sample_accession", ""),
+    }
+
+
+def _atb_elements(fasta: Mapping[str, Path], types: Sequence[str],
+                  outdir: Path, *, args: argparse.Namespace,
+                  cache: Path) -> dict[str, dict[str, str]]:
+    """AMR genotypes for the relatives, called here rather than looked up.
+
+    ATB publishes its own AMRFinderPlus table, but using it would mean
+    downloading 1.2 GB that expands to ~35 GB of per-genus indexes, and it
+    carries no coordinates, so --mge would have to call the genes again
+    anyway. The assemblies are already on disk, a run costs about a second
+    each and is cached, and calling them here means the query and its
+    relatives go through one AMRFinderPlus version and database.
+    """
+    kept: dict[str, dict[str, str]] = {}
+    with tempfile.TemporaryDirectory(prefix=".atb-amr-", dir=outdir) as tmp:
+        for sample, path in sorted(fasta.items()):
+            try:
+                found = amr.run(path, Path(tmp) / sample,
+                                threads=args.threads, organism=args.organism,
+                                database=args.amrfinder_db,
+                                extra_args=args.amrfinder_arg,
+                                label=sample, cache=cache)
+            except ExternalToolError as exc:
+                log.warning("amrfinder: %s failed, skipping it: %s",
+                            sample, exc)
+                continue
+            kept[sample] = {e.symbol: e.subtype or e.type
+                            for e in found
+                            if e.symbol and amr.wanted(e, types)}
+    total = sum(len(v) for v in kept.values())
+    log.info("atb: %d AMR element(s) across %d relatives", total, len(kept))
+    return kept
+
+
+def _atb_figure(query: Path, placed: Sequence[atb.Hit],
+                rows: Mapping[str, Mapping[str, str]], *,
+                fasta: Mapping[str, Path],
+                query_symbols: set[str],
+                relative_elements: Mapping[str, Mapping[str, str]],
+                outdir: Path, work: Path, args: argparse.Namespace,
+                fragmented: Mapping[str, str], query_caveat: str,
+                mge_contexts: Mapping[str, Mapping[str, models.MgeContext]],
+                mge_diffs: Sequence[mge.ContextDiff]) -> Path | None:
+    """The same figure, on a tree built from ANI rather than from SNPs."""
+    genomes = {figure.QUERY_LABEL: query}
+    genomes.update({h.sample: fasta[h.sample] for h in placed})
+    try:
+        names, matrix = ani.triangle(genomes, work, threads=args.threads)
+        tree = phylo.neighbour_joining(names, matrix)
+    except (ExternalToolError, ValueError) as exc:
+        log.warning("figure skipped: could not build a tree from ANI: %s",
+                    exc)
+        return None
+
+    annotations = {figure.QUERY_LABEL: figure.TipAnnotation(
+        label="QUERY", elements=query_symbols, is_query=True)}
+    context = _best_context([_atb_meta(rows.get(h.sample, {}))
+                             for h in placed])
+    for hit in placed:
+        meta = _atb_meta(rows.get(hit.sample, {}))
+        annotations[hit.sample] = figure.TipAnnotation(
+            label=hit.sample, detail=_tip_detail(meta, context),
+            elements=set(relative_elements.get(hit.sample, {})))
+
+    columns = sorted(query_symbols.union(
+        *(set(relative_elements.get(h.sample, {})) for h in placed))
+        if placed else query_symbols)
+    if mge_contexts:
+        order = mge.order_columns(columns, mge_contexts)
+        columns = [s for s in order if s in set(columns)]
+
+    called = analysis.verdicts(
+        query_symbols,
+        {h.sample: relative_elements.get(h.sample, {}) for h in placed},
+        len(placed), fragmented=fragmented, query_caveat=query_caveat)
+    verdict_of = {v.symbol: v.verdict for v in called}
+    unsure_of = {v.symbol for v in called if not v.confident}
+    frag_of = {figure.QUERY_LABEL: query_caveat,
+               **{h.sample: fragmented.get(h.sample, "") for h in placed}}
+
+    nested = outdir / report.PHYLO_DIR
+    hedge = {} if args.show_all else frag_of
+
+    def draw(cols: Sequence[str], stem: str, suffix: str = "") -> None:
+        figure.render(
+            tree, annotations, cols, verdict_of, nested / f"{stem}.svg",
+            png=outdir / f"{stem}.png",
+            title=f"AllTheBacteria neighbours of {query.name}{suffix}",
+            scale_unit="ANI distance (100 - ANI)",
+            mobile=_mobile_marks(
+                [_atb_relative(h, rows.get(h.sample, {})) for h in placed],
+                mge_contexts) or None,
+            mobile_window=args.mge_window if args.mge else 0,
+            contigs=_contig_links(
+                [_atb_relative(h, rows.get(h.sample, {})) for h in placed],
+                mge_contexts) or None,
+            fragmented=hedge, inconclusive=unsure_of)
+
+    draw(columns, "phylogeny")
+    phylo.write_newick(tree, nested / "phylogeny.nwk")
+    differing = differing_columns(
+        columns, verdict_of, {d.symbol for d in mge_diffs
+                              if d.verdict != "same"})
+    if differing and len(differing) < len(columns):
+        draw(differing, "phylogeny_changes", " \u2014 differences only")
+        log.info("figure: wrote a differences-only figure with %d of %d "
+                 "element(s)", len(differing), len(columns))
+    return outdir / "phylogeny.png"
+
+
+def analyse_query_atb(query: Path, outdir: Path, *,
+                      args: argparse.Namespace, cache: Path,
+                      types: list[str]) -> str:
+    """Run one query against AllTheBacteria instead of Pathogen Detection.
+
+    The answer has the same shape: closest relatives, what AMR elements
+    they share with the query, where those sit relative to mobile elements,
+    and a tree with the lot annotated on it. What differs is what the
+    source can support. ATB has no SNP clusters, no per-cluster tree and no
+    AST, so the tree is built here from ANI and the phenotype section is
+    absent; in exchange the sketch index covers every assembly, so there is
+    no representative set to screen and no cluster to expand.
+    """
+    outdir.mkdir(parents=True, exist_ok=True)
+    log.info("%s -> %s", query.name, outdir)
+    work = cache / "atb" / "work"
+    work.mkdir(parents=True, exist_ok=True)
+
+    elements = amr.run(query, outdir / report.AMR_DIR, threads=args.threads,
+                       organism=args.organism, database=args.amrfinder_db,
+                       extra_args=args.amrfinder_arg, cache=cache)
+    query_elements = amr.by_symbol(elements, types)
+    log.info("query: %d elements found, %d of type %s compared",
+             len(elements), len(query_elements), "/".join(types))
+
+    atb.ensure_ready(cache)
+    hits = atb.sketch_query(query, cache, knn=args.top,
+                            threads=args.threads)
+    hits = [h for h in hits if h.sample not in set(args.exclude or ())]
+    if not hits:
+        raise ClusteauError(
+            "no AllTheBacteria genome matched the query; check that the "
+            "sketch index is downloaded (`atb sketch fetch`)")
+    rows = atb.metadata([h.sample for h in hits], cache)
+    fasta = atb.download(rows, cache / "atb" / "assemblies", cache,
+                         parallel=args.download_threads)
+    placed = [h for h in hits if h.sample in fasta]
+    if len(placed) < 2:
+        raise ClusteauError(
+            f"only {len(placed)} relative assembly downloaded; at least two "
+            f"are needed to compare against")
+    log.info("ranking: %d relatives kept; closest %s at ANI %.3f",
+             len(placed), placed[0].sample, placed[0].ani)
+
+    limits = {"min_n50": args.min_n50, "max_contigs": args.max_contigs}
+    query_caveat = quality.from_fasta("query", query).fragmented(**limits)
+    if query_caveat:
+        log.warning("quality: the query assembly is fragmented (%s), so "
+                    "findings that rest on an absence will be marked "
+                    "inconclusive", query_caveat)
+    fragmented = {
+        h.sample: _atb_quality(h, rows.get(h.sample, {})).fragmented(**limits)
+        for h in placed}
+    poor = sum(1 for v in fragmented.values() if v)
+    if poor:
+        log.info("quality: %d of %d relatives are too fragmented to argue "
+                 "from absence", poor, len(placed))
+
+    relative_elements = _atb_elements(
+        {h.sample: fasta[h.sample] for h in placed}, types, outdir,
+        args=args, cache=cache)
+    mge_diffs: list[mge.ContextDiff] = []
+    mge_contexts: dict[str, dict[str, models.MgeContext]] = {}
+    mge_genomes: dict[str, models.GenomeMge] = {}
+    frag_by_asm = {**fragmented, "query": query_caveat}
+    if args.mge:
+        shown = {h.sample: fasta[h.sample]
+                 for h in placed[:args.mge_relatives]}
+        mge_diffs, mge_contexts, mge_genomes = _mobile_context(
+            query, elements, shown, outdir, args=args, session=make_session(),
+            cache=cache, fragmented=frag_by_asm, core=set(), types=types)
+        if mge_genomes.get("query"):
+            _export_contigs(query, outdir, genomes=mge_genomes,
+                            contexts=mge_contexts,
+                            query_symbols=query_elements,
+                            relative_elements=relative_elements)
+
+    figure_path = _atb_figure(
+        query, placed, rows, fasta=fasta, query_symbols=set(query_elements),
+        relative_elements=relative_elements, outdir=outdir, work=work,
+        args=args, fragmented=fragmented, query_caveat=query_caveat,
+        mge_contexts=mge_contexts, mge_diffs=mge_diffs)
+
+    results = report.Results(
+        query=query, group="all bacteria", source=atb.SOURCE,
+        metadata={h.sample: _atb_meta(rows.get(h.sample, {}))
+                  for h in placed},
+        query_elements=query_elements, relative_elements=relative_elements,
+        element_types=types,
+        relatives=[_atb_relative(h, rows.get(h.sample, {})) for h in placed],
+        figure=figure_path,
+        mge_diffs=mge_diffs, mge_contexts=mge_contexts,
+        mge_genomes=mge_genomes, mge_window=args.mge_window,
+        mge_fragmented={} if args.show_all else frag_by_asm,
+        fragmented=fragmented, query_caveat=query_caveat,
+        show_all=args.show_all, outdir=outdir)
+    return report.write(results, outdir)
+
 
 def query_stem(query: Path) -> str:
     """`isolate42.fna.gz` -> `isolate42`, compression suffixes included."""
@@ -639,7 +902,11 @@ def analyse_query(query: Path, outdir: Path, group: GroupData, *,
     mge_genomes: dict[str, models.GenomeMge] = {}
     if args.mge:
         mge_diffs, mge_contexts, mge_genomes = _mobile_context(
-            query, elements, relatives, assemblies, outdir, args=args,
+            query, elements,
+            assemblies.fetch([r.asm_acc for r in relatives if r.asm_acc]
+                             [:args.mge_relatives],
+                             "relative assemblies for MGE calling"),
+            outdir, args=args,
             session=session, cache=cache, fragmented=frag_by_asm,
             core=set(core), types=types)
 
@@ -738,20 +1005,19 @@ def _contig_links(
 
 def _mobile_context(
     query: Path, query_elements: Sequence[models.AmrElement],
-    relatives: Sequence[models.Relative],
-    assemblies: AssemblyCache, outdir: Path, *,
+    fasta: Mapping[str, Path], outdir: Path, *,
     args: argparse.Namespace, session: requests.Session, cache: Path,
     fragmented: Mapping[str, str], core: set[str], types: Sequence[str],
 ) -> tuple[list[mge.ContextDiff], dict[str, dict[str, models.MgeContext]],
            dict[str, models.GenomeMge]]:
     """Annotate the query and its relatives, then compare AMR gene contexts.
 
-    The relatives need their own AMRFinderPlus run: PD publishes gene symbols
-    for each isolate but no coordinates, and a context needs coordinates.
+    The relatives need their own AMRFinderPlus run whichever source they
+    came from: neither PD nor ATB publishes coordinates with its gene
+    symbols, and a context needs coordinates. `fasta` is the relatives
+    already on disk, keyed by the name they are reported under.
     """
     prof = mge.profiles(session, cache)
-    wanted = [r.asm_acc for r in relatives if r.asm_acc][:args.mge_relatives]
-    fasta = assemblies.fetch(wanted, "relative assemblies for MGE calling")
 
     genomes: dict[str, models.GenomeMge] = {}
     contexts: dict[str, dict[str, models.MgeContext]] = {}
@@ -840,8 +1106,14 @@ def _outdir_for(args: argparse.Namespace, query: Path, batch: bool) -> Path:
 
 def run(args: argparse.Namespace) -> str:
     """Execute the pipeline for every query and return the reports."""
-    if not args.group:
-        raise ClusteauError("--group is required")
+    atb_source = args.source == "atb"
+    if atb_source:
+        atb.require()
+        if args.group:
+            log.info("--group is ignored with --source atb: the sketch "
+                     "index covers every species at once")
+    elif not args.group:
+        raise ClusteauError("--group is required (or use --source atb)")
     queries = resolve_queries(args)
 
     types = _element_types(args.element_types)
@@ -850,10 +1122,10 @@ def run(args: argparse.Namespace) -> str:
     cache.mkdir(parents=True, exist_ok=True)
 
     batch = len(queries) > 1
-    if batch:
+    if batch and not atb_source:
         log.info("%d query genomes against %s; the group is screened once",
                  len(queries), args.group)
-    group = prepare_group(args, session, cache)
+    group = None if atb_source else prepare_group(args, session, cache)
 
     reports, failed = [], []
     for index, query in enumerate(queries, start=1):
@@ -861,9 +1133,13 @@ def run(args: argparse.Namespace) -> str:
             log.info("[%d/%d] %s", index, len(queries), query.name)
         outdir = _outdir_for(args, query, batch)
         try:
-            reports.append(analyse_query(
-                query, outdir, group, args=args, session=session,
-                cache=cache, types=types))
+            if group is None:
+                reports.append(analyse_query_atb(
+                    query, outdir, args=args, cache=cache, types=types))
+            else:
+                reports.append(analyse_query(
+                    query, outdir, group, args=args, session=session,
+                    cache=cache, types=types))
         except ClusteauError as exc:
             # One unusable genome must not lose the rest of the batch.
             if not batch:
@@ -892,10 +1168,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.list_groups:
             print("\n".join(pdftp.list_groups(session)))
             return 0
-        if not (args.query or args.query_list) or not args.group:
+        # --source atb searches every species at once, so it needs no group.
+        needs_group = args.source != "atb"
+        if not (args.query or args.query_list) or (needs_group
+                                                   and not args.group):
             parser.print_usage(sys.stderr)
             raise ClusteauError(
-                "--group and one of --query / --query-list are required")
+                "--group and one of --query / --query-list are required"
+                if needs_group else
+                "one of --query / --query-list is required")
         print(run(args))
         return 0
     except ClusteauError as exc:

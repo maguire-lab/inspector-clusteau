@@ -16,11 +16,15 @@ from __future__ import annotations
 import io
 import logging
 import tarfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from Bio import Phylo
 from Bio.Phylo.BaseTree import Clade, Tree
+from Bio.Phylo.TreeConstruction import (
+    DistanceMatrix,
+    DistanceTreeConstructor,
+)
 
 __all__ = ["graft_sister", "ladderize", "load_tree", "prune_to",
            "read_bundle_newick", "tip_names", "write_newick"]
@@ -106,3 +110,30 @@ def read_bundle_newick(bundle: Path) -> str | None:
     except (OSError, tarfile.TarError) as exc:
         log.warning("could not read the tree from %s: %s", bundle.name, exc)
         return None
+
+
+def neighbour_joining(names: Sequence[str],
+                      rows: Sequence[Sequence[float]]) -> Tree:
+    """A tree from an ANI distance matrix, for sources with no tree of own.
+
+    PD publishes a SNP tree per cluster; AllTheBacteria publishes none, so
+    the relatives are joined on 100 - ANI instead. The result is a
+    distance tree, not a phylogeny: it has no model of evolution behind it
+    and its branch lengths are percent nucleotide divergence. Treat it as
+    a guide to who resembles whom.
+    """
+    if len(names) < 2:
+        raise ValueError("a tree needs at least two genomes")
+    matrix = DistanceMatrix(list(names), [list(row) for row in rows])
+    tree = DistanceTreeConstructor().nj(matrix)
+    # Biopython names the internal nodes Inner1, Inner2...; they would be
+    # drawn as tips if left on.
+    for clade in tree.get_nonterminals():
+        clade.name = None
+    # NJ can place a joint slightly before its parent; a negative length
+    # draws as a branch going backwards.
+    for clade in tree.find_clades():
+        if clade.branch_length and clade.branch_length < 0:
+            clade.branch_length = 0.0
+    tree.root_at_midpoint()
+    return tree
