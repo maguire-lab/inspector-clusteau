@@ -17,13 +17,23 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-#: Below this contig N50 an assembly is treated as fragmented. Draft
-#: bacterial assemblies of reasonable quality sit well above it; PD accepts
-#: far worse, so a real relative set usually contains some.
-DEFAULT_MIN_N50 = 25_000
+#: Below this contig N50 an assembly is treated as fragmented, and so
+#: unable to support an argument from absence.
+#:
+#: Set against what PD actually holds, not a rule of thumb: across the
+#: 179,226 Campylobacter assemblies with statistics, contig N50 runs p5
+#: 22,103, p25 62,044, median 114,563, p75 157,233. A 100 kb floor is
+#: therefore roughly the median, and flags about 41% of the group.
+#:
+#: The bar is deliberately high. Being wrong here means reporting a gene
+#: loss or a context change that is only a gap in an assembly, which is
+#: worse than declining to call one; --show-all is there for the other view.
+DEFAULT_MIN_N50 = 100_000
 
-#: And above this many contigs, whatever the N50.
-DEFAULT_MAX_CONTIGS = 500
+#: And above this many contigs, whatever the N50. Contig counts in the same
+#: 179,226 assemblies run p25 28, median 42, p75 72, p95 163, so 100 sits
+#: near the 86th percentile and flags about 14%.
+DEFAULT_MAX_CONTIGS = 100
 
 
 @dataclass(frozen=True)

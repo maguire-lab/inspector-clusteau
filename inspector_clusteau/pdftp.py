@@ -106,12 +106,12 @@ def cluster_tree(session: requests.Session, group: str, pds_acc: str,
 
     dest = cache / "pd" / group / "trees" / pick
     if dest.exists():
-        log.info("SNP tree bundle for %s is cached", pds_acc)
+        log.info("tree: SNP bundle for %s is cached", pds_acc)
         return dest
 
     size = content_length(session, url)
     if size:
-        log.info("fetching SNP tree bundle for %s (%.0f MB)",
+        log.info("tree: fetching the SNP bundle for %s (%.0f MB)",
                  pds_acc, size / 1e6)
     try:
         # Already a .tar.gz, so it is stored as served.

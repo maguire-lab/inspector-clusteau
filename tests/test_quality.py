@@ -5,7 +5,7 @@ from __future__ import annotations
 import gzip
 from collections import Counter
 
-from inspector_clusteau import metadata, mge, quality
+from inspector_clusteau import figure, metadata, mge, quality
 from inspector_clusteau.analysis import verdicts
 from inspector_clusteau.metadata import ScanResult
 from inspector_clusteau.models import (
@@ -57,23 +57,29 @@ class TestStats:
 
 class TestFragmented:
     def test_low_n50_is_fragmented(self):
-        q = quality.Quality("a", contigs=300, n50=9_000)
+        q = quality.Quality("a", contigs=30, n50=9_000)
         assert "N50" in q.fragmented()
 
     def test_too_many_contigs_is_fragmented(self):
-        q = quality.Quality("a", contigs=900, n50=60_000)
+        # N50 comfortably over the floor, so only the contig rule can fire.
+        q = quality.Quality("a", contigs=900, n50=250_000)
         assert "contigs" in q.fragmented()
 
     def test_a_good_draft_is_not_fragmented(self):
-        assert quality.Quality("a", contigs=80, n50=120_000).fragmented() == ""
+        assert quality.Quality("a", contigs=42, n50=150_000).fragmented() == ""
+
+    def test_a_typical_pd_draft_near_the_floor_is_flagged(self):
+        # p25 of PD Campylobacter: good enough to compare, not to argue
+        # that something is absent.
+        assert quality.Quality("a", contigs=28, n50=62_000).fragmented()
 
     def test_a_closed_genome_is_not_fragmented(self):
         assert quality.Quality("a", contigs=1, n50=5_000_000).fragmented() == ""
 
     def test_thresholds_are_configurable(self):
-        q = quality.Quality("a", contigs=80, n50=30_000)
+        q = quality.Quality("a", contigs=80, n50=150_000)
         assert q.fragmented() == ""
-        assert "N50" in q.fragmented(min_n50=50_000)
+        assert "N50" in q.fragmented(min_n50=200_000)
 
     def test_unknown_quality_never_blocks_a_finding(self):
         assert quality.Quality("a").fragmented() == ""
@@ -229,3 +235,30 @@ class TestScanCounts:
         r = metadata.scan(path)
         assert r.gene_isolates == {}
         assert r.isolates == 1
+
+
+class TestFigureUncertainty:
+    """Absences in a fragmented assembly are hatched, presences are not."""
+
+    def _ann(self, elements, is_query=False):
+        return figure.TipAnnotation(label="x", elements=set(elements),
+                                    is_query=is_query)
+
+    def test_a_present_gene_is_never_in_doubt(self):
+        # "Still show genes present in fragmented genomes."
+        ann = self._ann({"tet(O)"})
+        assert not figure._unsure("tet(O)", ann, "N50 1,000 < 100,000")
+
+    def test_an_absence_in_a_fragmented_assembly_is_in_doubt(self):
+        ann = self._ann({"tet(O)"})
+        assert figure._unsure("blaOXA-61", ann, "N50 1,000 < 100,000")
+
+    def test_an_absence_in_a_good_assembly_is_a_real_absence(self):
+        ann = self._ann({"tet(O)"})
+        assert not figure._unsure("blaOXA-61", ann, "")
+
+    def test_the_cell_colour_is_unchanged_by_fragmentation(self):
+        # Hatching is an overlay; the state still says what is carried.
+        ann = self._ann({"tet(O)"})
+        assert figure._cell_state("tet(O)", ann, set()) == figure._GAINED_I
+        assert figure._cell_state("x", ann, set()) == figure._ABSENT_I

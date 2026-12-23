@@ -334,3 +334,105 @@ class TestWriteContigs:
         dest = tmp_path / "out.fna"
         mge.write_contigs(fasta, {"c1": ["x"]}, dest, "r")
         assert dest.read_text() == ">c1 r=x\nAAAA\nTTTT\n"
+
+
+def located(symbol, contig, start, genome="G"):
+    return MgeContext(genome, symbol, contig, "plasmid", "none", "", -1,
+                      start=start)
+
+
+class TestSharedContigs:
+    def test_only_contigs_with_more_than_one_gene_are_returned(self):
+        found = {"a": located("a", "c1", 10), "b": located("b", "c1", 90),
+                 "c": located("c", "c2", 10)}
+        assert mge.shared_contigs(found) == {"c1": ["a", "b"]}
+
+    def test_genes_without_a_contig_are_ignored(self):
+        found = {"a": located("a", "", 0), "b": located("b", "", 0)}
+        assert mge.shared_contigs(found) == {}
+
+
+class TestOrderColumns:
+    def test_genes_sharing_a_contig_become_adjacent(self):
+        cols = ["aadA2", "blaKPC-2", "sul1", "tet(A)"]
+        ctx = {"G": {"aadA2": located("aadA2", "c1", 500),
+                     "sul1": located("sul1", "c1", 100),
+                     "blaKPC-2": located("blaKPC-2", "c2", 10),
+                     "tet(A)": located("tet(A)", "c3", 10)}}
+        order = mge.order_columns(cols, ctx)
+        assert abs(order.index("sul1") - order.index("aadA2")) == 1
+
+    def test_a_block_follows_order_along_the_contig(self):
+        cols = ["aadA2", "sul1"]
+        ctx = {"G": {"aadA2": located("aadA2", "c1", 900),
+                     "sul1": located("sul1", "c1", 100)}}
+        assert mge.order_columns(cols, ctx) == ["sul1", "aadA2"]
+
+    def test_one_genome_anchors_the_order_not_an_average(self):
+        # Coordinates in different assemblies describe different contigs.
+        # The query holds all three, so its order along p1 is the one used;
+        # R1's unrelated numbering must not reshuffle them.
+        cols = ["aadA2", "qacEdelta1", "sul1"]
+        ctx = {"query": {"sul1": located("sul1", "p1", 1000),
+                         "qacEdelta1": located("qacEdelta1", "p1", 1800),
+                         "aadA2": located("aadA2", "p1", 2600)},
+               "R1": {"sul1": located("sul1", "x1", 10),
+                      "aadA2": located("aadA2", "x1", 900)}}
+        assert mge.order_columns(cols, ctx) == [
+            "sul1", "qacEdelta1", "aadA2"]
+
+    def test_the_query_anchors_a_tie(self):
+        cols = ["a", "b"]
+        ctx = {"R1": {"a": located("a", "x", 900),
+                      "b": located("b", "x", 100)},
+               "query": {"a": located("a", "p", 100),
+                         "b": located("b", "p", 900)}}
+        assert mge.order_columns(cols, ctx) == ["a", "b"]
+
+    def test_a_gene_missing_from_the_anchor_goes_after(self):
+        cols = ["a", "b", "c"]
+        ctx = {"query": {"a": located("a", "p", 900),
+                         "c": located("c", "p", 100)},
+               "R1": {"a": located("a", "x", 1), "b": located("b", "x", 2)}}
+        order = mge.order_columns(cols, ctx)
+        assert order.index("c") < order.index("a") < order.index("b")
+
+    def test_a_block_sits_where_its_leftmost_member_sat(self):
+        cols = ["aaa", "bbb", "ccc", "ddd"]
+        ctx = {"G": {"bbb": located("bbb", "c1", 10),
+                     "ddd": located("ddd", "c1", 20)}}
+        assert mge.order_columns(cols, ctx) == ["aaa", "bbb", "ddd", "ccc"]
+
+    def test_co_location_in_any_genome_groups_the_pair(self):
+        cols = ["aaa", "bbb", "ccc"]
+        ctx = {"G1": {"aaa": located("aaa", "c1", 10),
+                      "ccc": located("ccc", "c9", 10)},
+               "G2": {"aaa": located("aaa", "x", 10),
+                      "ccc": located("ccc", "x", 20)}}
+        order = mge.order_columns(cols, ctx)
+        assert abs(order.index("aaa") - order.index("ccc")) == 1
+
+    def test_grouping_is_transitive_across_genomes(self):
+        # a+b together in one genome, b+c in another: all three form a block.
+        cols = ["a", "b", "c", "z"]
+        ctx = {"G1": {"a": located("a", "p", 10), "b": located("b", "p", 20)},
+               "G2": {"b": located("b", "q", 10), "c": located("c", "q", 20)}}
+        order = mge.order_columns(cols, ctx)
+        assert order[:3] == ["a", "b", "c"]
+
+    def test_every_column_survives_exactly_once(self):
+        cols = ["a", "b", "c", "d", "e"]
+        ctx = {"G": {"a": located("a", "c1", 5), "e": located("e", "c1", 1)}}
+        order = mge.order_columns(cols, ctx)
+        assert sorted(order) == sorted(cols)
+        assert len(order) == len(cols)
+
+    def test_no_contexts_leaves_the_order_alone(self):
+        cols = ["c", "a", "b"]
+        assert mge.order_columns(cols, {}) == cols
+
+    def test_a_context_for_an_unknown_symbol_is_ignored(self):
+        cols = ["a"]
+        ctx = {"G": {"ghost": located("ghost", "c1", 1),
+                     "a": located("a", "c1", 2)}}
+        assert mge.order_columns(cols, ctx) == ["a"]

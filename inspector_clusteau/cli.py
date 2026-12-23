@@ -21,6 +21,9 @@ from inspector_clusteau import (
     amr,
     analysis,
     ani,
+    artifacts,
+    catalog,
+    constants,
     figure,
     metadata,
     mge,
@@ -31,7 +34,7 @@ from inspector_clusteau import (
     report,
 )
 from inspector_clusteau.assemblies import AssemblyCache
-from inspector_clusteau.constants import ELEMENT_TYPES
+from inspector_clusteau.constants import DEFAULT_ELEMENT_TYPES, ELEMENT_TYPES
 from inspector_clusteau.errors import ClusteauError, ExternalToolError
 from inspector_clusteau.fetch import make_session
 from inspector_clusteau.tsv import clean
@@ -135,12 +138,12 @@ def build_parser() -> argparse.ArgumentParser:
                             "(default: 10)")
 
     group = parser.add_argument_group("confidence")
-    group.add_argument("--core-threshold", type=float, default=0.95,
+    group.add_argument("--core-threshold", type=float, default=0.90,
                        metavar="F",
                        help="elements carried by at least this fraction of "
                             "the organism group's isolates are intrinsic, "
                             "and are hidden unless --show-all "
-                            "(default: 0.95)")
+                            "(default: 0.90)")
     group.add_argument("--show-all", action="store_true",
                        help="report every gain, loss and context change as a "
                             "firm finding. By default one that rests on an "
@@ -173,9 +176,11 @@ def build_parser() -> argparse.ArgumentParser:
     group = parser.add_argument_group("modes")
     group.add_argument("--list-groups", action="store_true",
                        help="print the PD organism groups and exit")
-    group.add_argument("--element-types", default="AMR",
+    group.add_argument("--element-types",
+                       default=",".join(DEFAULT_ELEMENT_TYPES),
                        help=f"element types compared: comma-separated subset "
-                            f"of {','.join(ELEMENT_TYPES)} (default: AMR)")
+                            f"of {','.join(ELEMENT_TYPES)} (default: "
+                            f"{','.join(DEFAULT_ELEMENT_TYPES)})")
     return parser
 
 
@@ -193,13 +198,30 @@ def _element_types(value: str) -> list[str]:
     return types
 
 
-def _relative_genotypes(row, types: list[str]) -> dict[str, str]:
-    """PD genotype summaries for one isolate, limited to the wanted types."""
+def _relative_genotypes(row, types: list[str],
+                        subtype_of: Mapping[str, str] | None = None,
+                        ) -> dict[str, str]:
+    """PD genotype summaries for one isolate, limited to the wanted types.
+
+    PD gives one undifferentiated `stress_genotypes` column, so asking for a
+    single stress subtype means classifying its symbols against
+    AMRFinderPlus's own catalogue. Without the catalogue the subtype cannot
+    be told, and the symbols are left out rather than guessed at.
+    """
     columns = {"AMR": "AMR_genotypes", "STRESS": "stress_genotypes",
                "VIRULENCE": "virulence_genotypes"}
+    known = dict(subtype_of or {})
     found: dict[str, str] = {}
     for element_type in types:
-        found.update(metadata.parse_genotypes(row.get(columns[element_type])))
+        if element_type in columns:
+            found.update(
+                metadata.parse_genotypes(row.get(columns[element_type])))
+            continue
+        # A STRESS subtype: take the column, then keep only its members.
+        stress = metadata.parse_genotypes(row.get("stress_genotypes"))
+        found.update({
+            symbol: qualifier for symbol, qualifier in stress.items()
+            if known and catalog.classify(symbol, known) == element_type})
     return found
 
 
@@ -251,6 +273,10 @@ def build_figure(
         metadata: Mapping[str, Mapping[str, str]] | None = None,
         mobile: Mapping[str, set[str]] | None = None,
         mobile_window: int = 0,
+        contigs: Mapping[str, Mapping[str, Sequence[str]]] | None = None,
+        column_order: Sequence[str] | None = None,
+        fragmented: Mapping[str, str] | None = None,
+        query_caveat: str = "",
 ) -> Path | None:
     """Prune the cluster SNP tree to the relatives, graft the query, annotate.
 
@@ -286,9 +312,17 @@ def build_figure(
     columns = sorted(
         query_symbols.union(*(set(relative_elements.get(r.target_acc, {}))
                               for r in placed)) if placed else query_symbols)
-    verdict_of = {v.symbol: v.verdict for v in analysis.verdicts(
+    if column_order:
+        # Keep the contig-aware order, restricted to what is on this figure.
+        wanted = set(columns)
+        columns = ([s for s in column_order if s in wanted]
+                   + [s for s in columns if s not in set(column_order)])
+    called = analysis.verdicts(
         query_symbols, {r.target_acc: relative_elements.get(r.target_acc, {})
-                        for r in placed}, len(placed))}
+                        for r in placed}, len(placed),
+        fragmented=fragmented, query_caveat=query_caveat)
+    verdict_of = {v.symbol: v.verdict for v in called}
+    unsure_of = {v.symbol for v in called if not v.confident}
 
     rows = metadata or {}
     plotted = [rows.get(r.target_acc, {}) for r in placed]
@@ -312,7 +346,12 @@ def build_figure(
         pruned, annotations, columns, verdict_of, nested / "phylogeny.svg",
         png=outdir / "phylogeny.png",
         title=f"{group} cluster {placed[0].pds_acc}",
-        mobile=mobile or None, mobile_window=mobile_window)
+        mobile=mobile or None, mobile_window=mobile_window,
+        contigs=contigs or None,
+        fragmented={figure.QUERY_LABEL: query_caveat,
+                    **{r.target_acc: (fragmented or {}).get(r.target_acc, "")
+                       for r in placed}},
+        inconclusive=unsure_of)
     phylo.write_newick(pruned, nested / "phylogeny.nwk")
     return outdir / "phylogeny.png"
 
@@ -395,9 +434,9 @@ def prepare_group(args: argparse.Namespace, session: requests.Session,
                   cache: Path) -> GroupData:
     """Fetch and screen the group once, however many queries follow."""
     pdg = pdftp.latest_run(session, args.group)
-    log.info("organism group %s, latest SNP run %s", args.group, pdg)
+    log.info("group: %s, latest SNP run %s", args.group, pdg)
     isolates = pdftp.cluster_list(session, args.group, pdg, cache)
-    log.info("cluster list: %d isolates", len(isolates))
+    log.info("group: %d isolates in the cluster list", len(isolates))
     meta_path = pdftp.metadata_table(session, args.group, pdg, cache)
 
     by_cluster = analysis.group_by_cluster(isolates)
@@ -431,9 +470,9 @@ def analyse_query(query: Path, outdir: Path, group: GroupData, *,
     elements = amr.run(query, outdir / report.AMR_DIR,
                        threads=args.threads, organism=args.organism,
                        database=args.amrfinder_db,
-                       extra_args=args.amrfinder_arg)
+                       extra_args=args.amrfinder_arg, cache=cache)
     query_elements = amr.by_symbol(elements, types)
-    log.info("query AMRFinderPlus: %d elements total, %d of type %s",
+    log.info("query: %d elements found, %d of type %s compared",
              len(elements), len(query_elements), "/".join(types))
 
     # Stage 1: screen the group's cluster representatives.
@@ -481,7 +520,8 @@ def analyse_query(query: Path, outdir: Path, group: GroupData, *,
     if not ranked:
         raise ClusteauError("no relatives passed the ANI/AF thresholds")
     relatives = ranked[:args.top]
-    log.info("top relative: %s ANI=%.3f cluster=%s", relatives[0].asm_acc,
+    log.info("ranking: %d relatives kept; closest %s at ANI %.3f in "
+             "cluster %s", len(relatives), relatives[0].asm_acc,
              relatives[0].ani, relatives[0].pds_acc)
 
     # 6. Metadata and AST for the relatives and their whole clusters.
@@ -493,7 +533,7 @@ def analyse_query(query: Path, outdir: Path, group: GroupData, *,
         count_genes=not args.show_all)
     rows = collected.rows
     ast_isolates = collected.ast_isolates
-    log.info("metadata for %d isolates (%d relatives + cluster context)",
+    log.info("metadata: %d isolates (%d relatives + cluster context)",
              len(rows), len(relative_targets))
 
     # Elements carried by nearly every isolate of this organism group are
@@ -502,13 +542,29 @@ def analyse_query(query: Path, outdir: Path, group: GroupData, *,
             else {s: collected.gene_isolates[s]
                   for s in collected.core_elements(args.core_threshold)})
     if core:
-        log.info("hiding %d element(s) carried by >=%.0f%% of the %d isolates "
-                 "in %s (--show-all keeps them): %s", len(core),
-                 args.core_threshold * 100, collected.isolates, args.group,
-                 ", ".join(sorted(core)))
+        log.info("elements: hiding %d intrinsic element(s) carried by "
+                 ">=%.0f%% of %s's %d isolates, --show-all keeps them: %s",
+                 len(core), args.core_threshold * 100, args.group,
+                 collected.isolates, ", ".join(sorted(core)))
+
+    subtype_of: dict[str, str] = {}
+    if any(t in constants.STRESS_SUBTYPES for t in types):
+        subtypes = "/".join(t for t in types
+                            if t in constants.STRESS_SUBTYPES)
+        subtype_of = catalog.subtypes(catalog.database_dir(args.amrfinder_db))
+        if subtype_of:
+            log.info("elements: %d gene families read from AMRFinderPlus, to "
+                     "pick %s out of PD's stress genotypes",
+                     len(subtype_of), subtypes)
+        else:
+            log.warning("elements: AMRFinderPlus's gene catalogue could not "
+                        "be read, so PD's stress genotypes cannot be split "
+                        "by subtype and relatives will show no %s genes",
+                        subtypes)
 
     relative_elements = {t: _drop_core(_relative_genotypes(rows.get(t, {}),
-                                                           types), core)
+                                                           types, subtype_of),
+                                       core)
                          for t in relative_targets}
     query_elements = _drop_core(query_elements, core)
 
@@ -518,9 +574,9 @@ def analyse_query(query: Path, outdir: Path, group: GroupData, *,
     query_quality = quality.from_fasta("query", query)
     query_caveat = query_quality.fragmented(**limits)
     if query_caveat:
-        log.warning("the query assembly is fragmented (%s); gains, losses "
-                    "and context changes that rest on an absence will be "
-                    "marked inconclusive", query_caveat)
+        log.warning("quality: the query assembly is fragmented (%s), so "
+                    "findings that rest on an absence will be marked "
+                    "inconclusive", query_caveat)
     frag_by_target = {
         t: quality.from_metadata(t, rows.get(t, {})).fragmented(**limits)
         for t in relative_targets}
@@ -529,16 +585,16 @@ def analyse_query(query: Path, outdir: Path, group: GroupData, *,
     frag_by_asm["query"] = query_caveat
     poor = sum(1 for v in frag_by_target.values() if v)
     if poor:
-        log.info("%d of %d relatives are too fragmented to argue from "
-                 "absence", poor, len(frag_by_target))
+        log.info("quality: %d of %d relatives are too fragmented to argue "
+                 "from absence", poor, len(frag_by_target))
     relative_ast = {t: a for t in relative_targets
                     if (a := metadata.parse_ast(
                         rows.get(t, {}).get("AST_phenotypes")))}
     cluster_ast = {t: a for t in cluster_members
                    if (a := metadata.parse_ast(
                        rows.get(t, {}).get("AST_phenotypes")))}
-    log.info("AST phenotypes: %d/%d relatives, %d/%d isolates in matched "
-             "clusters", len(relative_ast), len(relative_targets),
+    log.info("phenotypes: AST for %d/%d relatives and %d/%d isolates in "
+             "the matched clusters", len(relative_ast), len(relative_targets),
              len(cluster_ast), len(cluster_members))
 
     # 6b. Mobile-element context for the query and the relatives shown.
@@ -549,7 +605,7 @@ def analyse_query(query: Path, outdir: Path, group: GroupData, *,
         mge_diffs, mge_contexts, mge_genomes = _mobile_context(
             query, elements, relatives, assemblies, outdir, args=args,
             session=session, cache=cache, fragmented=frag_by_asm,
-            core=set(core))
+            core=set(core), types=types)
 
     tree = None
     if relatives[0].pds_acc:
@@ -560,7 +616,16 @@ def analyse_query(query: Path, outdir: Path, group: GroupData, *,
     svg = build_figure(relatives, query_elements, relative_elements, tree,
                        outdir, group=args.group, metadata=rows,
                        mobile=_mobile_marks(relatives, mge_contexts),
-                       mobile_window=args.mge_window if args.mge else 0)
+                       mobile_window=args.mge_window if args.mge else 0,
+                       contigs=_contig_links(relatives, mge_contexts),
+                       column_order=mge.order_columns(
+                           sorted({s for e in relative_elements.values()
+                                   for s in e} | set(query_elements)),
+                           mge_contexts) if mge_contexts else None,
+                       # --show-all asserts every finding, so nothing on
+                       # the figure is hedged either.
+                       fragmented={} if args.show_all else frag_by_target,
+                       query_caveat="" if args.show_all else query_caveat)
 
     if args.mge and mge_genomes.get("query"):
         _export_contigs(query, outdir, genomes=mge_genomes,
@@ -617,12 +682,27 @@ def _mobile_marks(
     return marks
 
 
+def _contig_links(
+    relatives: Sequence[models.Relative],
+    contexts: Mapping[str, Mapping[str, models.MgeContext]],
+) -> dict[str, dict[str, list[str]]]:
+    """Per figure tip, the contigs carrying more than one AMR gene."""
+    names = {r.asm_acc: r.target_acc for r in relatives if r.asm_acc}
+    names["query"] = figure.QUERY_LABEL
+    links = {}
+    for genome, found in contexts.items():
+        tip = names.get(genome)
+        if tip and (shared := mge.shared_contigs(found)):
+            links[tip] = shared
+    return links
+
+
 def _mobile_context(
     query: Path, query_elements: Sequence[models.AmrElement],
     relatives: Sequence[models.Relative],
     assemblies: AssemblyCache, outdir: Path, *,
     args: argparse.Namespace, session: requests.Session, cache: Path,
-    fragmented: Mapping[str, str], core: set[str],
+    fragmented: Mapping[str, str], core: set[str], types: Sequence[str],
 ) -> tuple[list[mge.ContextDiff], dict[str, dict[str, models.MgeContext]],
            dict[str, models.GenomeMge]]:
     """Annotate the query and its relatives, then compare AMR gene contexts.
@@ -636,17 +716,17 @@ def _mobile_context(
 
     genomes: dict[str, models.GenomeMge] = {}
     contexts: dict[str, dict[str, models.MgeContext]] = {}
-    log.info("annotating mobile elements in the query and %d relatives",
-             len(fasta))
+    log.info("mge: annotating the query and %d relatives (Prodigal, HMMER "
+             "and AMRFinderPlus per genome)", len(fasta))
     with tempfile.TemporaryDirectory(prefix=".mge-", dir=outdir) as scratch:
         work = Path(scratch)
         targets: list[tuple[str, Path]] = [("query", query)]
         targets += sorted(fasta.items())
         for name, path in targets:
             try:
-                genome = mge.annotate(name, path, prof, work)
+                genome = mge.annotate(name, path, prof, work, cache)
             except ExternalToolError as exc:
-                log.warning("mobile-element annotation failed for %s: %s",
+                log.warning("mge: annotation failed for %s, skipping it: %s",
                             name, exc)
                 continue
             # The query was already annotated in step 2; only the relatives
@@ -657,10 +737,14 @@ def _mobile_context(
                 elements = amr.run(path, work / name, threads=args.threads,
                                    organism=args.organism,
                                    database=args.amrfinder_db,
-                                   extra_args=args.amrfinder_arg)
+                                   extra_args=args.amrfinder_arg,
+                                   label=name, cache=cache)
             genomes[name] = genome
+            # The same elements the rest of the report compares: the chosen
+            # types, minus the group's intrinsic ones.
             contexts[name] = mge.per_symbol(mge.contexts(
-                genome, [e for e in elements if e.symbol not in core],
+                genome, [e for e in elements
+                         if e.symbol not in core and amr.wanted(e, types)],
                 window=args.mge_window))
 
     query_contexts = contexts.get("query", {})
@@ -668,8 +752,12 @@ def _mobile_context(
     diffs = mge.compare(query_contexts, others, fragmented,
                         show_all=args.show_all)
     differing = sum(1 for d in diffs if d.verdict == "different")
-    log.info("mobile-element context: %d query AMR genes, %d differ from "
-             "the relatives", len(diffs), differing)
+    if artifacts.summary():
+        log.info("cache: reused earlier annotation (%s); --cache holds it",
+                 artifacts.summary())
+    unsure = sum(1 for d in diffs if d.verdict == "inconclusive")
+    log.info("mge: %d query element(s) placed, %d differ from the relatives, "
+             "%d inconclusive", len(diffs), differing, unsure)
     return diffs, contexts, genomes
 
 

@@ -30,13 +30,13 @@ and the NCBI datasets API:
 4. Annotate the query genome for AMR genes with a local AMRFinderPlus.
 5. Place the query on the phylogeny, then summarise the relatives' contextual
    data and the resistome differences between them and the query.
-6. Generate a phylogeny figure that captures those comparisons.
+6. Generate a phylogeny figure that captures those comparisons. AMR gene gain/loss/inconclusive are annotated next to the tree. AMR genes are grouped so a contig's genes sit together, ordered along the contig in whichever genome carries most of them (the query wins ties).
 
 Several queries can share one run (`--query a.fna b.fna`, or
 `--query-list`). Step 1 is done once for the whole batch; the rest
 runs per genome, each into its own results directory.
 
-Given clinical/public health targeted use, by default AMR genes present in ~95% of the organism group are not shown and losses based on low quality genomes are reported as inconclusive.
+Given clinical/public health targeted use, by default AMR genes present in ~90% of the organism group are not shown and losses based on low quality genomes are reported as inconclusive.
 If you want to return all information the `--show-all` option will provide this in detail.
 
 ![Klebsiella Query Phylogeny](https://raw.githubusercontent.com/maguire-lab/inspector-clusteau/main/docs/phylogeny.png)
@@ -147,9 +147,9 @@ required unless you are using `--list-groups`.
 | Option | Effect |
 |---|---|
 | `--show-all` | keep everything: elements carried by nearly every isolate of the organism group, and findings that rest on an absence in a fragmented assembly. By default the first are hidden and the second marked inconclusive |
-| `--core-threshold F` | elements carried by at least this fraction of the organism group's isolates are intrinsic, and are hidden unless `--show-all` (default 0.95) |
-| `--min-n50 BP` | assemblies below this contig N50 cannot support an argument from absence (default 25000) |
-| `--max-contigs N` | nor can assemblies above this many contigs (default 500) |
+| `--core-threshold F` | elements carried by at least this fraction of the organism group's isolates are intrinsic, and are hidden unless `--show-all` (default 0.90) |
+| `--min-n50 BP` | assemblies below this contig N50 cannot support an argument from absence (default 100000, near the median of PD's own assemblies) |
+| `--max-contigs N` | nor can assemblies above this many contigs (default 100) |
 
 **External tools**
 
@@ -167,7 +167,7 @@ required unless you are using `--list-groups`.
 | Option | Effect |
 |---|---|
 | `--list-groups` | print the PD organism groups and exit |
-| `--element-types LIST` | element types compared: a comma-separated subset of `AMR,STRESS,VIRULENCE` (default `AMR`) |
+| `--element-types LIST` | element types compared: a comma-separated subset of `AMR,BIOCIDE,STRESS,VIRULENCE,METAL,HEAT,ACID` (default `AMR,BIOCIDE`). `AMR`, `STRESS` and `VIRULENCE` are AMRFinderPlus types; the rest are `STRESS` subtypes, selectable alone so biocide resistance can be compared without metal, heat and acid tolerance. PD reports all stress genes in one column, so a subtype is resolved against AMRFinderPlus's own gene catalogue (`fam.tsv`) |
 
 ### Outputs
 
@@ -254,12 +254,17 @@ a single table.
 
 Everything is cached under `--cache`, so the large download happens once per organism group and later runs reuse it.
 
+AMRFinderPlus, Prodigal and HMMER output is cached there too, under
+`annotations/`, so a genome is annotated once and later runs read the result
+back. This is based on a combined hash so changes to a genome, upgrading a database or changing `--organism` re-runs what
+is affected and nothing else. If you need to force a clean re-run then delete `annotations/` entirely.
+
 ### Mobile-element context (`--mge`)
 
 To quickly try to flag any changes in AMR gene's associations with MGE (for follow-up detailed analysis). 
 We implement an optional and relatively crude MGE analysis.
 This annotates query and relative genomes using the proMGE recombinase HMM hits and flags any AMR gene within
-10kbp (default) of that recombinase. This analysis does also require running AMRFinderPlus on relatives as the exact coordinates are required (although these could be recovered from MicroBIG-EE). 
+10kbp (default) of that recombinase. This analysis does also require running AMRFinderPlus on relatives as the exact coordinates are required (although these are cached between runs and in theory could just be recovered from NCBI PD's BigQuery). 
 
 ## Caveats
 

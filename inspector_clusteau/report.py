@@ -554,5 +554,6 @@ def write(r: Results, outdir: Path) -> str:
 
     text = "\n".join(out) + "\n"
     (outdir / "report.txt").write_text(text)
-    log.info("wrote %s", outdir / "report.txt")
+    log.info("output: wrote report.txt and %d table(s) to %s",
+             len(list(outdir.glob("*.tsv"))), outdir)
     return text

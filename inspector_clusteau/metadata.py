@@ -109,5 +109,5 @@ def scan(path: Path, *, collect: Iterable[str] = (),
                 parse_genotypes(row.get("AMR_genotypes")).keys())
 
     result.isolates = total
-    log.info("scanned %d isolate records in the PD metadata table", total)
+    log.info("metadata: scanned %d isolate records in the PD table", total)
     return result

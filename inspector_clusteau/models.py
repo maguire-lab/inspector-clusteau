@@ -132,6 +132,8 @@ class MgeContext:
     mge_class: str
     subfamily: str
     distance: int
+    #: Where the gene starts on its contig, for ordering co-located genes.
+    start: int = 0
     #: No recombinase was found, but the gene lies close enough to a contig
     #: end that one could sit just past the break. Makes "none" unreliable.
     near_edge: bool = False

@@ -29,6 +29,7 @@ from pathlib import Path
 
 import requests
 
+from inspector_clusteau import artifacts
 from inspector_clusteau.errors import ExternalToolError
 from inspector_clusteau.fetch import download
 from inspector_clusteau.models import (
@@ -91,7 +92,8 @@ def profiles(session: requests.Session, cache: Path) -> Profiles:
     if not combined.exists():
         home.mkdir(parents=True, exist_ok=True)
         archive = home / "hmms.tgz"
-        log.info("fetching the proMGE recombinase HMMs (first run only)")
+        log.info("mge: fetching the proMGE recombinase HMMs "
+                 "(first run only)")
         download(session, HMM_URL, archive)
         digest = hashlib.md5(archive.read_bytes()).hexdigest()
         if digest != HMM_MD5:
@@ -121,7 +123,8 @@ def profiles(session: requests.Session, cache: Path) -> Profiles:
                        (float(v) for v in _GA.findall(text)), strict=True))
     unknown = set(cutoffs) - set(SUBFAMILIES)
     if unknown:
-        log.warning("proMGE profiles not in the known subfamily map: %s",
+        log.warning("mge: proMGE profiles not in the known subfamily "
+                    "map: %s",
                     ", ".join(sorted(unknown)))
     return Profiles(combined, cutoffs)
 
@@ -137,13 +140,28 @@ def _run(cmd: list[str], tool: str, hint: str) -> None:
         raise ExternalToolError(f"{tool} failed:\n{proc.stderr.strip()}")
 
 
-def call_proteins(fasta: Path, workdir: Path) -> Path:
-    """Translate an assembly's genes with Prodigal."""
+def call_proteins(fasta: Path, workdir: Path,
+                  cache: Path | None = None) -> Path:
+    """Translate an assembly's genes with Prodigal.
+
+    With `cache`, a genome already translated by the same Prodigal is read
+    back instead of being translated again.
+    """
     workdir.mkdir(parents=True, exist_ok=True)
-    faa = workdir / f"{fasta.name}.faa"
-    _run(["prodigal", "-i", str(fasta), "-a", str(faa), "-q",
-          "-o", "/dev/null"], "prodigal", "prodigal")
-    return faa
+
+    def produce(dest: Path) -> None:
+        _run(["prodigal", "-i", str(fasta), "-a", str(dest), "-q",
+              "-o", "/dev/null"], "prodigal", "prodigal")
+
+    if cache is None:
+        faa = workdir / f"{fasta.name}.faa"
+        produce(faa)
+        return faa
+    return artifacts.cached_run(
+        cache, "prodigal",
+        artifacts.key([artifacts.digest(fasta),
+                       artifacts.tool_version("prodigal", "-v")]),
+        ".faa", produce, what=fasta.name)
 
 
 def _proteins(faa: Path) -> dict[str, tuple[str, int, int]]:
@@ -162,7 +180,8 @@ def _proteins(faa: Path) -> dict[str, tuple[str, int, int]]:
     return found
 
 
-def search(faa: Path, prof: Profiles, workdir: Path) -> list[Recombinase]:
+def search(faa: Path, prof: Profiles, workdir: Path,
+           cache: Path | None = None) -> list[Recombinase]:
     """Recombinase hits over the gathering cutoff each profile carries.
 
     The cutoff is applied to the full-sequence score. proMGE publishes no
@@ -171,9 +190,23 @@ def search(faa: Path, prof: Profiles, workdir: Path) -> list[Recombinase]:
     `hmmsearch --cut_ga` does) would drop real multi-domain matches, so the
     sequence score is the one tested.
     """
-    table = workdir / f"{faa.stem}.tbl"
-    _run(["hmmsearch", "-E", "1e-3", "--tblout", str(table),
-          "-o", "/dev/null", str(prof.path), str(faa)], "hmmsearch", "hmmer")
+    def produce(dest: Path) -> None:
+        _run(["hmmsearch", "-E", "1e-3", "--tblout", str(dest),
+              "-o", "/dev/null", str(prof.path), str(faa)],
+             "hmmsearch", "hmmer")
+
+    if cache is None:
+        table = workdir / f"{faa.stem}.tbl"
+        produce(table)
+    else:
+        table = artifacts.cached_run(
+            cache, "hmmsearch",
+            # The profile set is part of the answer, so its checksum is
+            # part of the key: new proMGE HMMs mean a new search.
+            artifacts.key([artifacts.digest(faa),
+                           artifacts.tool_version("hmmsearch", "-h"),
+                           HMM_MD5]),
+            ".tbl", produce, what=faa.name)
 
     coords = _proteins(faa)
     hits: dict[str, Recombinase] = {}
@@ -249,11 +282,11 @@ def replicons(fasta: Path,
     return found
 
 
-def annotate(accession: str, fasta: Path, prof: Profiles,
-             workdir: Path) -> GenomeMge:
+def annotate(accession: str, fasta: Path, prof: Profiles, workdir: Path,
+             cache: Path | None = None) -> GenomeMge:
     """Call genes, find recombinases and classify contigs for one assembly."""
-    faa = call_proteins(fasta, workdir)
-    hits = search(faa, prof, workdir)
+    faa = call_proteins(fasta, workdir, cache)
+    hits = search(faa, prof, workdir, cache)
     found = replicons(fasta, hits)
     plasmids = sum(1 for r in found.values()
                    if r.kind in ("plasmid", "plasmid-like"))
@@ -290,7 +323,7 @@ def contexts(genome: GenomeMge, elements: Iterable[AmrElement],
             replicon=replicon.kind if replicon else "unplaced",
             mge_class=nearest.mge_class if nearest else "none",
             subfamily=nearest.subfamily if nearest else "",
-            distance=distance,
+            distance=distance, start=element.start,
             near_edge=nearest is None and length > 0 and edge < window))
     return sorted(found, key=lambda c: c.symbol)
 
@@ -477,5 +510,88 @@ def write_contigs(fasta: Path, wanted: Mapping[str, Sequence[str]],
                     out.write(f">{name} {note}={','.join(wanted[name])}\n")
             elif keeping:
                 out.write(line)
-    log.info("wrote %d contigs to %s", written, dest)
+    log.info("mge: wrote %d query contig(s) to %s", written, dest.name)
     return written
+
+
+
+def _root(parent: dict[str, str], item: str) -> str:
+    while parent[item] != item:
+        parent[item] = parent[parent[item]]
+        item = parent[item]
+    return item
+
+
+def order_columns(columns: Sequence[str],
+                  contexts: Mapping[str, Mapping[str, MgeContext]],
+                  ) -> list[str]:
+    """Column order that keeps genes sharing a contig side by side.
+
+    Two genes are grouped when they sit on one contig in any annotated
+    genome, which makes a cassette array or a plasmid's cargo read as one
+    block in every row instead of being scattered across the matrix.
+
+    A block sits where its leftmost member sat, so the order stays close to
+    the one it was given. Within a block genes follow their order along the
+    contig in a single anchor genome -- the one carrying most of the block,
+    preferring the query -- because coordinates from different assemblies
+    describe different contigs and cannot be averaged or compared.
+    """
+    order = list(columns)
+    place = {symbol: i for i, symbol in enumerate(order)}
+    parent = {symbol: symbol for symbol in order}
+
+    for found in contexts.values():
+        shared: dict[str, list[str]] = {}
+        for symbol, context in found.items():
+            if symbol in parent and context.contig:
+                shared.setdefault(context.contig, []).append(symbol)
+        for members in shared.values():
+            for other in members[1:]:
+                parent[_root(parent, other)] = _root(parent, members[0])
+
+    blocks: dict[str, list[str]] = {}
+    for symbol in order:
+        blocks.setdefault(_root(parent, symbol), []).append(symbol)
+
+    def anchor_for(block: Sequence[str]) -> Mapping[str, MgeContext]:
+        """The genome carrying most of this block; the query wins ties."""
+        best: Mapping[str, MgeContext] = {}
+        best_n = 0
+        for genome, found in contexts.items():
+            n = sum(1 for symbol in block if symbol in found)
+            if n > best_n or (n == best_n and genome == "query" and n):
+                best, best_n = found, n
+        return best
+
+    ordered: list[str] = []
+    for block in sorted(blocks.values(),
+                        key=lambda b: min(place[s] for s in b)):
+        if len(block) == 1:
+            ordered += block
+            continue
+        anchor = anchor_for(block)
+
+        def along_contig(symbol: str,
+                         anchor: Mapping[str, MgeContext] = anchor,
+                         ) -> tuple[int, str, int, int]:
+            context = anchor.get(symbol)
+            if context is None:
+                # Not in the anchor: keep it after those that are, in the
+                # order it came in, rather than invent a position for it.
+                return 1, "", 0, place[symbol]
+            return 0, context.contig, context.start, place[symbol]
+
+        ordered += sorted(block, key=along_contig)
+    return ordered
+
+
+def shared_contigs(contexts: Mapping[str, MgeContext],
+                   ) -> dict[str, list[str]]:
+    """Contig -> the AMR genes on it, for contigs carrying more than one."""
+    found: dict[str, list[str]] = {}
+    for symbol, context in contexts.items():
+        if context.contig:
+            found.setdefault(context.contig, []).append(symbol)
+    return {contig: sorted(symbols) for contig, symbols in found.items()
+            if len(symbols) > 1}

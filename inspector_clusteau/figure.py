@@ -22,7 +22,7 @@ from Bio.Phylo.BaseTree import Tree
 from matplotlib import pyplot as plt
 from matplotlib.colors import ListedColormap
 from matplotlib.lines import Line2D
-from matplotlib.patches import Patch
+from matplotlib.patches import Patch, Rectangle
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +75,17 @@ _ABSENT = "#EAEAEA"
 _DOT = "white"
 _DOT_SIZE = 11
 
+#: Genes sharing a contig are joined by a bar under the row. Drawn in the
+#: cell's own colours it would vanish, so it sits just below the cells.
+_LINK = "#555555"
+_LINK_WIDTH = 1.6
+
+#: An absence in a fragmented assembly is hatched rather than tinted: the
+#: hues carry findings, and "we cannot tell" is not one. Hatching also
+#: survives any kind of colour blindness, and greyscale printing.
+_UNSURE_HATCH = "/////"
+_UNSURE_EDGE = "#AAAAAA"
+
 # Cell states, in the order the colormap indexes them.
 _ABSENT_I, _SHARED_I, _GAINED_I, _QUERY_I = range(4)
 _CMAP = ListedColormap([_ABSENT, _SHARED, _GAINED, _QUERY])
@@ -96,6 +107,15 @@ class TipAnnotation:
         return f"{self.label}\n{self.detail}" if self.detail else self.label
 
 
+def _unsure(symbol: str, ann: TipAnnotation, caveat: str) -> bool:
+    """Whether this cell's emptiness is an absence or just a gap.
+
+    Presence is always trustworthy, however poor the assembly, so only an
+    empty cell in a fragmented genome is in doubt.
+    """
+    return bool(caveat) and symbol not in ann.elements
+
+
 def _cell_state(symbol: str, ann: TipAnnotation,
                 query_elements: set[str]) -> int:
     if symbol not in ann.elements:
@@ -110,18 +130,34 @@ def render(tree: Tree, annotations: Mapping[str, TipAnnotation],
            path: Path, *, title: str, png: Path | None = None,
            scale_unit: str = "SNPs",
            mobile: Mapping[str, set[str]] | None = None,
-           mobile_window: int = 0) -> Path:
+           mobile_window: int = 0,
+           contigs: Mapping[str, Mapping[str, Sequence[str]]] | None = None,
+           fragmented: Mapping[str, str] | None = None,
+           inconclusive: set[str] | None = None,
+           ) -> Path:
     """Write the figure. `columns` is the element order, left to right.
 
     `mobile` maps a tip name to the elements that sit within the window of a
-    recombinase in that genome; those cells are boxed. A tip missing from it
+    recombinase in that genome; those cells get a dot. A tip missing from it
     was not annotated, which is said on the figure rather than left to look
     like an absence.
+
+    `contigs` maps a tip to its contigs that carry more than one of these
+    genes, each listing them; those genes are joined by a bar.
+
+    `fragmented` maps a tip to why its assembly cannot be argued from. Its
+    genes are still shown; only its empty cells are hatched, since they may
+    be gaps in the assembly rather than true absences. `inconclusive` names
+    the elements whose gain or loss therefore cannot be claimed, whose
+    labels stay neutral.
     """
     with plt.rc_context(_STYLE):
         return _render(tree, annotations, columns, verdicts, path,
                        title=title, png=png, scale_unit=scale_unit,
-                       mobile=mobile, mobile_window=mobile_window)
+                       fragmented=fragmented,
+                       inconclusive=inconclusive or set(),
+                       mobile=mobile, mobile_window=mobile_window,
+                       contigs=contigs)
 
 
 def _mobile_legend(mobile: Mapping[str, set[str]] | None,
@@ -134,7 +170,9 @@ def _mobile_legend(mobile: Mapping[str, set[str]] | None,
              if window else "recombinase nearby")
     entries: list[Patch | Line2D] = [
         Line2D([0], [0], marker="o", color="none",
-               markerfacecolor="#555555", markersize=4, label=label)]
+               markerfacecolor="#555555", markersize=4, label=label),
+        Line2D([0], [0], color=_LINK, linewidth=_LINK_WIDTH,
+               label="same contig")]
     if unannotated:
         entries.append(Patch(facecolor="none", edgecolor="none",
                              label="*  not annotated for MGEs"))
@@ -145,7 +183,10 @@ def _render(tree: Tree, annotations: Mapping[str, TipAnnotation],
             columns: Sequence[str], verdicts: Mapping[str, str],
             path: Path, *, title: str, png: Path | None,
             scale_unit: str, mobile: Mapping[str, set[str]] | None,
-            mobile_window: int) -> Path:
+            mobile_window: int,
+            contigs: Mapping[str, Mapping[str, Sequence[str]]] | None,
+            fragmented: Mapping[str, str] | None = None,
+            inconclusive: set[str] | None = None) -> Path:
     order = [t.name for t in tree.get_terminals()]
     n_rows, n_cols = len(order), len(columns)
     query_elements = next(
@@ -207,10 +248,27 @@ def _render(tree: Tree, annotations: Mapping[str, TipAnnotation],
     ax_grid.imshow(matrix, cmap=_CMAP, vmin=0, vmax=3, aspect="auto",
                    extent=(-0.5, n_cols - 0.5, n_rows + 0.5, 0.5),
                    interpolation="nearest")
+
+    # Hatch the absences that a fragmented assembly cannot vouch for.
+    unsure = fragmented or {}
+    for row, name in enumerate(order, start=1):
+        caveat = unsure.get(name, "")
+        if not caveat:
+            continue
+        for col, symbol in enumerate(columns):
+            if _unsure(symbol, annotations[name], caveat):
+                ax_grid.add_patch(Rectangle(
+                    (col - 0.5, row - 0.5), 1, 1, facecolor="none",
+                    edgecolor=_UNSURE_EDGE, hatch=_UNSURE_HATCH,
+                    linewidth=0.0, zorder=3))
     ax_grid.set_xticks(range(n_cols))
     ax_grid.set_xticklabels(columns, rotation=90, fontsize=7,
                             family="monospace")
     for label, symbol in zip(ax_grid.get_xticklabels(), columns, strict=True):
+        if symbol in (inconclusive or set()):
+            # Neither a gain nor a loss can be claimed for this element, so
+            # its name stays neutral rather than advertising one.
+            continue
         verdict = verdicts.get(symbol, "")
         if verdict == "query_unique":
             label.set_color(_QUERY)
@@ -239,6 +297,21 @@ def _render(tree: Tree, annotations: Mapping[str, TipAnnotation],
     ax_grid.set_yticks([y + 0.5 for y in range(n_rows + 1)], minor=True)
     ax_grid.grid(which="minor", color="white", linewidth=1.4)
 
+    if contigs:
+        at = {symbol: i for i, symbol in enumerate(columns)}
+        for row, name in enumerate(order, start=1):
+            for members in contigs.get(name, {}).values():
+                here = sorted(at[s] for s in members
+                              if s in at and s in annotations[name].elements)
+                if len(here) > 1:
+                    # One bar per contig, spanning its genes. Grouped
+                    # columns keep it short; a long one means the block
+                    # was broken up by another genome's arrangement.
+                    ax_grid.plot([here[0], here[-1]], [row + 0.34] * 2,
+                                 color=_LINK, linewidth=_LINK_WIDTH,
+                                 solid_capstyle="round", zorder=5,
+                                 clip_on=False)
+
     if mobile:
         dots = [(col, row)
                 for row, name in enumerate(order, start=1)
@@ -253,11 +326,19 @@ def _render(tree: Tree, annotations: Mapping[str, TipAnnotation],
     fig.suptitle(title, x=0.03, y=1 - 0.28 / fig_h, ha="left",
                  fontsize=11, fontweight="bold")
     legend_x = (0.25 + tree_in + label_in + grid_in + 0.18) / fig_w
+    unsure_legend: list[Patch] = []
+    if unsure and any(unsure.values()):
+        unsure_legend.append(Patch(
+            facecolor=_ABSENT, edgecolor=_UNSURE_EDGE, hatch=_UNSURE_HATCH,
+            linewidth=0.0,
+            label="absent, but the assembly is\nfragmented: inconclusive"))
+
     fig.legend(handles=[
         Patch(facecolor=_QUERY, label="carried by the query"),
         Patch(facecolor=_SHARED, label="shared with the query"),
         Patch(facecolor=_GAINED, label="absent from the query"),
         Patch(facecolor=_ABSENT, label="absent"),
+        *unsure_legend,
         Line2D([0], [0], marker="o", color=_QUERY, linestyle="",
                label="query, placed by ANI"),
         *_mobile_legend(mobile, mobile_window, unannotated),
@@ -273,5 +354,5 @@ def _render(tree: Tree, annotations: Mapping[str, TipAnnotation],
     fig.savefig(png, dpi=200, bbox_inches="tight",
                 facecolor=BACKGROUND, transparent=False)
     plt.close(fig)
-    log.info("wrote %s", path)
+    log.info("figure: wrote %s", png.name)
     return path

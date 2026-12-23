@@ -40,4 +40,16 @@ INTERMEDIATE = frozenset({"I", "SSD"})
 SUSCEPTIBLE = frozenset({"S"})
 
 #: AMRFinderPlus element types that can be compared.
-ELEMENT_TYPES = ("AMR", "STRESS", "VIRULENCE")
+#: What `--element-types` accepts. AMR, STRESS and VIRULENCE are
+#: AMRFinderPlus types; the rest are its STRESS subtypes, selectable on
+#: their own so biocide resistance can be compared without dragging in
+#: metal, heat and acid tolerance.
+ELEMENT_TYPES = ("AMR", "BIOCIDE", "STRESS", "VIRULENCE", "METAL", "HEAT",
+                 "ACID")
+
+#: The subtypes of STRESS, which PD reports in one undifferentiated column.
+STRESS_SUBTYPES = ("BIOCIDE", "METAL", "HEAT", "ACID")
+
+#: Compared by default: acquired resistance, and the biocide genes that
+#: travel with it on the same elements.
+DEFAULT_ELEMENT_TYPES = ("AMR", "BIOCIDE")
