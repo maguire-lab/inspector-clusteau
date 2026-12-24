@@ -20,20 +20,38 @@ log = logging.getLogger(__name__)
 #: Below this contig N50 an assembly is treated as fragmented, and so
 #: unable to support an argument from absence.
 #:
-#: Set against what PD actually holds, not a rule of thumb: across the
-#: 179,226 Campylobacter assemblies with statistics, contig N50 runs p5
-#: 22,103, p25 62,044, median 114,563, p75 157,233. A 100 kb floor is
-#: therefore roughly the median, and flags about 41% of the group.
+#: Measured, not guessed. validation/ cuts 45 closed genomes to a ladder
+#: of target N50 and asks how often the AMR-MGE association call still
+#: matches the closed-genome answer:
 #:
-#: The bar is deliberately high. Being wrong here means reporting a gene
-#: loss or a context change that is only a gap in an assembly, which is
-#: worse than declining to call one; --show-all is there for the other view.
-DEFAULT_MIN_N50 = 100_000
+#:     N50      500k    250k    150k    100k     60k     30k     15k
+#:     agree   1.000   0.998   0.995   0.996   0.983   0.946   0.929
+#:
+#: Agreement holds above 98% down to 60 kb and falls away below it, so
+#: that is where the floor sits. An earlier 100 kb floor was set from the
+#: distribution of PD's assemblies rather than from error, and flagged
+#: about 41% of Campylobacter as unusable to buy 1.3 points of agreement
+#: it did not need.
+#:
+#: Being wrong here means reporting a gene loss or context change that is
+#: only a gap in an assembly, so the bar is still deliberately cautious;
+#: --show-all is there for the other view.
+DEFAULT_MIN_N50 = 60_000
 
-#: And above this many contigs, whatever the N50. Contig counts in the same
-#: 179,226 assemblies run p25 28, median 42, p75 72, p95 163, so 100 sits
-#: near the 86th percentile and flags about 14%.
-DEFAULT_MAX_CONTIGS = 100
+#: And above this many contigs, whatever the N50.
+#:
+#: Measured the same way, binning every genome-by-level observation by its
+#: actual contig count rather than inferring a figure from the N50 result:
+#:
+#:     contigs   0-25   25-50  50-75  75-100  100-150  150-200  200-300
+#:     agree    1.000   0.999  0.996   0.999    0.985    0.968    0.979
+#:     worst    1.000   0.941  0.941   0.974    0.846    0.615    0.870
+#:
+#: Mean agreement stays at or above 0.985 to 150 contigs; past that both
+#: the mean and the worst case drop sharply. 150 also pairs sensibly with
+#: the 60 kb floor, where the median assembly has 108 contigs: a cap of
+#: 100 would make the contig rule bind before the N50 rule ever did.
+DEFAULT_MAX_CONTIGS = 150
 
 
 @dataclass(frozen=True)

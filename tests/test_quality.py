@@ -68,10 +68,26 @@ class TestFragmented:
     def test_a_good_draft_is_not_fragmented(self):
         assert quality.Quality("a", contigs=42, n50=150_000).fragmented() == ""
 
-    def test_a_typical_pd_draft_near_the_floor_is_flagged(self):
-        # p25 of PD Campylobacter: good enough to compare, not to argue
-        # that something is absent.
-        assert quality.Quality("a", contigs=28, n50=62_000).fragmented()
+    def test_a_draft_just_above_the_floor_is_trusted(self):
+        # p25 of PD Campylobacter. The validation study measured 98.3%
+        # association agreement at N50 60 kb, so an assembly here is
+        # good enough to argue from; the old 100 kb floor refused it.
+        assert quality.Quality("a", contigs=28, n50=62_000).fragmented() == ""
+
+    def test_a_draft_below_the_measured_floor_is_flagged(self):
+        # At N50 30 kb agreement falls to 94.6%, which is where the
+        # floor stops trusting an absence.
+        assert "N50" in quality.Quality("a", contigs=90, n50=30_000
+                                        ).fragmented()
+
+    def test_the_contig_cap_matches_the_n50_floor(self):
+        # At the 60 kb floor the median assembly has 108 contigs, so a
+        # cap below that would bind before the N50 rule ever did.
+        assert quality.Quality("a", contigs=108, n50=62_000
+                               ).fragmented() == ""
+        # Past 150 both mean and worst-case agreement drop sharply.
+        assert "contigs" in quality.Quality("a", contigs=200, n50=250_000
+                                            ).fragmented()
 
     def test_a_closed_genome_is_not_fragmented(self):
         assert quality.Quality("a", contigs=1, n50=5_000_000).fragmented() == ""

@@ -105,7 +105,25 @@ _PLASMID_MARKERS = frozenset({"huh_y1", "huh_y2", "ser_ce"})
 MAX_PLASMID_BP = 1_000_000
 
 #: How far from an AMR gene a recombinase still counts as its context.
-DEFAULT_WINDOW = 10_000
+#:
+#: Swept over 909 AMR genes in 45 closed genomes, scored against whether
+#: the gene is really plasmid-borne (validation/, V5):
+#:
+#:     window    10k     15k     20k     25k     30k     50k    100k
+#:     sens    0.589   0.628   0.656   0.684   0.713   0.784   0.858
+#:     spec    0.887   0.869   0.860   0.845   0.837   0.802   0.758
+#:
+#: 25 kb trades about 4 points of specificity for 10 of sensitivity
+#: against the old 10 kb default, which is the right side of that trade
+#: for a tool whose job is to raise candidates for a human to check.
+#:
+#: It is also still a proximity argument. A longer window stops being
+#: one: at 50 kb the window already spans the entire replicon for 37% of
+#: plasmid-borne genes, and at 100 kb for 72%, so the apparent accuracy
+#: gain past 30 kb is the question quietly changing from "is a
+#: recombinase nearby" to "does this replicon carry one at all". At
+#: 25 kb that figure is 8%.
+DEFAULT_WINDOW = 25_000
 
 _NAME = re.compile(r"^NAME\s+(\S+)", re.MULTILINE)
 _GA = re.compile(r"^GA\s+([\d.]+)", re.MULTILINE)

@@ -176,10 +176,6 @@ def verdicts(query_symbols: set[str],
     for elements in relative_elements.values():
         symbols |= set(elements)
 
-    missing_relatives = sorted({r for g, e in relative_elements.items()
-                                for r in [fragmented.get(g, "")] if r})
-    worst = missing_relatives[0] if missing_relatives else ""
-
     def caveat_for(symbol: str) -> str:
         if symbol in query_symbols:
             # A gain is only doubtful if a relative could have lost it to
@@ -189,8 +185,12 @@ def verdicts(query_symbols: set[str],
             reasons = sorted({r for r in lacking if r})
             return (f"{len(reasons)} fragmented relative(s) lack it, "
                     f"e.g. {reasons[0]}") if reasons else ""
-        return query_caveat or (f"fragmented relatives, e.g. {worst}"
-                                if worst else "")
+        # The gene is in a relative and not in the query, so the doubtful
+        # half of that is the query's own absence: only the query's
+        # assembly can undermine it. A fragmented relative cannot --
+        # seeing the gene there is positive evidence, and fragmentation
+        # hides genes rather than inventing them.
+        return query_caveat
 
     result = [
         ElementVerdict(

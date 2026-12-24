@@ -4,19 +4,20 @@
 
 [![CI](https://github.com/maguire-lab/inspector-clusteau/actions/workflows/ci.yml/badge.svg)](https://github.com/maguire-lab/inspector-clusteau/actions/workflows/ci.yml)
 
-Find the closest **NCBI Pathogen Detection** relatives of a local query genome,
+Find the closest **NCBI Pathogen Detection** (default) or **AllTheBacteria** relatives of a local query genome,
 then summarise what is known about them: where and when they were collected,
-how their resistance genes compare with the query's, and any measured
-antimicrobial susceptibility (AST) phenotypes they carry.
+how their resistance genes compare with the query's (and their MGE and contig-context), 
+and any measured antimicrobial susceptibility (AST) phenotypes they carry.
 
 ***Note:** if you need this routinely and in near real-time, the better route is
 to upload your bacterial data to NCBI and request inclusion in Pathogen
 Detection, which then does the clustering for you. See this
 [page](https://www.ncbi.nlm.nih.gov/pathogens/submit-data/) for details.*
 
-`inspector-clusteau` works entirely from the NCBI Pathogen Detection FTP site
-and the NCBI datasets API:
+`inspector-clusteau` primarily acts as an interface/query tool built on top of NCBI Pathogen Detection FTP, 
+NCBI datasets tools, and/or the AllTheBacteria-cli tool:
 
+For NCBI Pathogen Detection source:
 1. Download one representative genome from each PD cluster in the organism
    group. The representative is the lowest assembly accession in the cluster,
    so a run is reproducible; `--max-candidates` subsamples the clusters and
@@ -25,8 +26,15 @@ and the NCBI datasets API:
 3. Download every genome in the best-matching cluster, or clusters where the
    top hits tie, together with that cluster's SNP phylogeny, isolate metadata
    and PD's own AMR gene calls.
+
+For AllTheBacteria source:
+1. Download the AllTheBactreia sketch index and metadata tables.
+2. Find closest related genomes using `atb sketch query` in `atb-cli`
+3. Download relative genomes
+
+Then both run the following:
 4. Annotate the query genome for AMR genes with a local AMRFinderPlus.
-5. Place the query on the phylogeny, then summarise the relatives' contextual
+5. Place the query on the phylogeny (or build a NJ ANI-based tree when using AllTheBacteria source), then summarise the relatives' contextual
    data and the resistome differences between them and the query.
 6. Generate a phylogeny figure that captures those comparisons. AMR gene gain/loss/inconclusive are annotated next to the tree. AMR genes are grouped so a contig's genes sit together, ordered along the contig in whichever genome carries most of them (the query wins ties), and genes sharing a contig in a genome are joined by a bar.
 
@@ -34,7 +42,7 @@ Several queries can share one run (`--query a.fna b.fna`, or
 `--query-list`). Step 1 is done once for the whole batch; the rest
 runs per genome, each into its own results directory.
 
-Given clinical/public health targeted use, by default AMR genes present in ~90% of the organism group are not shown and losses based on low quality genomes are reported as inconclusive.
+Given clinical/public health targeted use, by default AMR genes present in ~90% of the organism group are not shown (PD source only) and losses based on low quality genomes are reported as inconclusive.
 If you want to return all information the `--show-all` option will provide this in detail.
 
 ![Klebsiella Query Phylogeny](https://raw.githubusercontent.com/maguire-lab/inspector-clusteau/main/docs/phylogeny.png)
@@ -137,7 +145,7 @@ required unless you are using `--list-groups`.
 | Option | Effect |
 |---|---|
 | `--mge` | annotate mobile-element context with the proMGE recombinase HMMs and flag query AMR genes whose context differs from the relatives'. Off by default: it adds a Prodigal, HMMER and AMRFinderPlus run per relative |
-| `--mge-window BP` | how far from an AMR gene a recombinase still counts as its context (default 10000) |
+| `--mge-window BP` | how far from an AMR gene a recombinase still counts as its context (default 25000; see `validation/` for the sensitivity/specificity sweep) |
 | `--mge-relatives N` | how many of the top relatives to annotate (default 10) |
 
 **Confidence**
@@ -146,8 +154,8 @@ required unless you are using `--list-groups`.
 |---|---|
 | `--show-all` | keep everything: elements carried by nearly every isolate of the organism group, and findings that rest on an absence in a fragmented assembly. By default the first are hidden and the second marked inconclusive |
 | `--core-threshold F` | elements carried by at least this fraction of the organism group's isolates are intrinsic, and are hidden unless `--show-all` (default 0.90) |
-| `--min-n50 BP` | assemblies below this contig N50 cannot support an argument from absence (default 100000, near the median of PD's own assemblies) |
-| `--max-contigs N` | nor can assemblies above this many contigs (default 100) |
+| `--min-n50 BP` | assemblies below this contig N50 cannot support an argument from absence (default 60000, where measured agreement starts to fall; see `validation/`) |
+| `--max-contigs N` | nor can assemblies above this many contigs (default 150, chosen the same way) |
 
 **External tools**
 
@@ -269,45 +277,9 @@ is affected and nothing else. If you need to force a clean re-run then delete `a
 To quickly try to flag any changes in AMR gene's associations with MGE (for follow-up detailed analysis). 
 We implement an optional and relatively crude MGE analysis.
 This annotates query and relative genomes using the proMGE recombinase HMM hits and flags any AMR gene within
-10kbp (default) of that recombinase. This analysis does also require running AMRFinderPlus on relatives as the exact coordinates are required (although these are cached between runs and in theory could just be recovered from NCBI PD's BigQuery). 
+25kbp (default) of that recombinase. This analysis does also require running AMRFinderPlus on relatives as the exact coordinates are required (although these are cached between runs and in theory could just be recovered from NCBI PD's BigQuery or the ATB parquet files). 
 
 The report lists each recombinase subfamily found and the MGE types proMGE associates with it. Some subfamilies serve more than one: proMGE separates phage from phage-like, and conjugative elements from mobility islands, by the genes flanking the recombinase (phage structural genes, conjugation machinery), which we don't look for. So both possibilities are reported (`Phage or Phage_like`, `Conjugative_element or Mobility_island`) rather than asserting one. Recombinases proMGE classes as `Cellular` (Xer-like, a host function rather than an element) are dropped.
-
-The report also groups the query's AMR genes into potential MGEs — one recombinase and the genes within the window of it — naming the genes in each and saying how many relatives are inferred to carry the same association (the same genes, by the same kind of recombinase, on the same kind of replicon). A relative too fragmented to place a gene on a replicon is counted as `cannot tell` rather than as lacking it. This is inference from co-occurrence: no element boundary is resolved, so it says the pieces sit together, not that they are one element.
-
-## AllTheBacteria instead of PD (`--source atb`)
-
-`--source atb` swaps the database: relatives come from [AllTheBacteria](https://allthebacteria.org) (2,763,297 assemblies, all bacteria) via its sketch index, instead of from one NCBI Pathogen Detection organism group. `--group` is not needed and is ignored.
-
-Needs the [atb CLI](https://github.com/AllTheBacteria/atb-cli) (MIT, a single Go binary, not on conda):
-
-```bash
-go install github.com/allthebacteria/atb-cli/cmd/atb@latest
-clusteau --query genome.fna --source atb --mge
-```
-
-That is all: the first run downloads what it needs into `--cache` (about 300 MB of metadata tables and a 4.2 GB sketch index, under `<cache>/atb/data`), and later runs find it and do nothing. Each piece is checked separately, so an interrupted first run resumes rather than starting over. Deleting the cache really does reset it, because `--data-dir` keeps atb out of its own `~/.local/share`.
-
-Two tables, `run.parquet` and the ENA table, are fetched only when a query needs their columns, and atb names them when they are missing so the fetch follows what it asks for rather than a hardcoded list that goes stale each release. OSF serves them unreliably; if they cannot be had the run carries on without country, collection date and platform, which label the figure's tips but feed nothing in the comparison.
-
-`amrfinderplus.parquet` is never fetched. It is 1.2 GB that expands to ~35 GB of per-genus indexes, and it carries no coordinates, so `--mge` would have to call the genes again anyway. The relatives' assemblies are downloaded regardless, AMRFinderPlus takes about a second each and is cached, and running it here means the query and its relatives go through one AMRFinderPlus version and database — which PD cannot promise.
-
-What changes:
-
-| | `--source pd` | `--source atb` |
-|---|---|---|
-| scope | one organism group | every species at once |
-| finding relatives | two-stage skani screen over cluster representatives | one sketch-index search (`atb sketch query`) |
-| relatives' AMR | PD's `AMR_genotypes` column | AMRFinderPlus run locally, same version as the query |
-| tree | PD's SNP tree for the matched cluster | neighbour-joining on 100 − ANI, built here with skani |
-| tree scale | SNPs | ANI distance |
-| AST phenotypes | yes | **none** — ATB holds no phenotypic data, so that section is absent |
-| intrinsic-element hiding | prevalence across the group | **not applied** — no cheap per-species prevalence |
-| metadata | PD's rich epi fields | country, collection date, platform, MLST, sylph species |
-
-Everything else is the same: the AMR comparison and its verdicts, the fragmented-assembly hedging, the `--mge` analysis, the report sections and both figures.
-
-Two things to be aware of. The ATB tree is a **distance tree, not a phylogeny** — no model of evolution, branch lengths are percent nucleotide divergence — so it is a guide to who resembles whom, not a inferred history. And because the sketch index spans all bacteria, a query with no close relative will still return its ten nearest genomes, which may be a different species; check the `source` and species columns in the report.
 
 ## Caveats
 
@@ -319,4 +291,16 @@ Two things to be aware of. The ATB tree is a **distance tree, not a phylogeny** 
 - PD's AMR genotypes came from the AMRFinderPlus version and database recorded in `amrfinder_version` / `refgene_db_version`. If those differ from your
   local database there may be small differences (although if `--mge` is run then the same versions will be used for everything).
 - Contextual data (and especially AST) are highly incomplete and varied in quality.
+- The proMGE profiles shipped with the tool are HUH relaxases, serine
+  recombinases and Cas1 — six models in all. Measured against ISEScan on
+  45 closed genomes, they fall inside **6.3% of the IS elements present**:
+  the DDE transposases that carry most acquired AMR (IS26, IS1, IS3,
+  ISAba1, ISEcp1, IS1999) and the tyrosine recombinases of integrons and
+  most phages have no model here. When a HUH profile does fire it is
+  almost always right, but a gene with no hit nearby may well be mobile.
+  See [`validation/RESULTS.md`](validation/RESULTS.md).
+- `plasmid-like` is reliable on closed genomes (precision 1.000) and
+  unreliable on drafts (33–48% correct), because the rule is "carries a
+  mobility gene and is under 1 Mb" and every contig of a draft is under
+  1 Mb. If you need the replicon call to be right, use `mob_recon`.
 - MGE detection relying on proMGE recombinases will not find lytic or non-integrating phages, non-mobilizable rep-only plasmids, non-autonomous elements mobilized in trans (e.g., MITEs, MICs, IS deletion derivatives), retroelements such as group II introns, retrons and DGRs, homing-endonuclease elements (HNH, LAGLIDADG), decayed or domesticated islands whose recombinase has been lost or pseudogenized, divergent recombinases (e.g., serine resolvases and DUF/transposon-associated proteins), and/or orphan integron cassettes carrying only an attC site with no nearby intI.

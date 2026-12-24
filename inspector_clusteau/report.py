@@ -294,7 +294,7 @@ def _relatives(r: Results, rows: Sequence[Mapping[str, object]],
     out.append(f"relatives ({len(rows)}{aligned})")
     # ATB ranks by sketch ANI and reports no alignment fraction, so the
     # column is shown only when something filled it in.
-    has_af = any(float(row["AF_query"] or 0) for row in rows)
+    has_af = any(float(str(row["AF_query"]) or 0) for row in rows)
     for rank, row in enumerate(rows, start=1):
         ast = " AST" if row["has_ast"] else ""
         af = f" AF {row['AF_query']}" if has_af else ""
@@ -329,9 +329,16 @@ def _genes(r: Results, rows: Sequence[Mapping[str, object]],
     """Every element accounted for, by verdict, with the odd ones named."""
     mean_jaccard = (sum(float(str(row["jaccard"])) for row in rows) / len(rows)
                     if rows else 0.0)
+    # A gain or loss rests on an absence, and an absence from a
+    # fragmented assembly is not evidence. ElementVerdict.confident
+    # already knows this, and the figure and the mobile-element section
+    # both honour it; counting it here too keeps the headline line from
+    # claiming more than the rest of the report will support.
     by_verdict: dict[str, list[str]] = {}
+    unsure: dict[str, list[str]] = {}
     for v in verdict_list:
-        by_verdict.setdefault(v.verdict, []).append(v.symbol)
+        target = by_verdict if v.confident else unsure
+        target.setdefault(v.verdict, []).append(v.symbol)
 
     out.append("")
     n = len(r.query_symbols)
@@ -348,12 +355,17 @@ def _genes(r: Results, rows: Sequence[Mapping[str, object]],
               ("relative_only", "in some relatives, not the query"))
     for verdict, label in labels:
         symbols = by_verdict.get(verdict, [])
-        if not symbols:
+        hedged = unsure.get(verdict, [])
+        if not symbols and not hedged:
             continue
         line = f"  {label:<34}{len(symbols)}"
-        if verdict != "shared_all" and len(symbols) <= 8:
+        if verdict != "shared_all" and symbols and len(symbols) <= 8:
             line += f": {', '.join(symbols)}"
         out.append(line)
+        if hedged:
+            named = (f": {', '.join(hedged)}" if len(hedged) <= 8 else "")
+            out.append(f"  {'':<34}{len(hedged)} more inconclusive, the "
+                       f"assemblies cannot settle it{named}")
 
 
 def _phenotypes(r: Results, out: list[str]) -> None:
