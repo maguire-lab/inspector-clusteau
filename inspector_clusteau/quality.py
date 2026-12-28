@@ -1,10 +1,10 @@
-"""Assembly quality, and what it licenses you to conclude.
+"""Assembly quality, and which conclusions it supports.
 
-A fragmented draft is the main source of false findings in this tool. A gene
-can be missing from the assembly rather than from the genome, and a
-recombinase can sit just past a contig break rather than be absent. Both
-look identical to a real gain, loss or context change, so findings that rest
-on an absence are marked inconclusive when the assembly cannot support them.
+A fragmented draft is the main source of false findings here. A gene can be
+missing from the assembly rather than from the genome, and a recombinase
+can sit just past a contig break. Either looks like a real gain, loss or
+context change, so a finding that rests on an absence is marked
+inconclusive when the assembly cannot carry it.
 """
 
 from __future__ import annotations
@@ -20,22 +20,20 @@ log = logging.getLogger(__name__)
 #: Below this contig N50 an assembly is treated as fragmented, and so
 #: unable to support an argument from absence.
 #:
-#: Measured, not guessed. validation/ cuts 45 closed genomes to a ladder
-#: of target N50 and asks how often the AMR-MGE association call still
-#: matches the closed-genome answer:
+#: From validation/, which cuts 45 closed genomes to a ladder of target
+#: N50 and asks how often the AMR-MGE association call still matches the
+#: closed-genome answer:
 #:
 #:     N50      500k    250k    150k    100k     60k     30k     15k
 #:     agree   1.000   0.998   0.995   0.996   0.983   0.946   0.929
 #:
-#: Agreement holds above 98% down to 60 kb and falls away below it, so
-#: that is where the floor sits. An earlier 100 kb floor was set from the
-#: distribution of PD's assemblies rather than from error, and flagged
-#: about 41% of Campylobacter as unusable to buy 1.3 points of agreement
-#: it did not need.
+#: Agreement holds above 98% down to 60 kb and falls away below. An
+#: earlier 100 kb floor came from the distribution of PD's assemblies
+#: instead of from error, and flagged about 41% of Campylobacter as
+#: unusable for 1.3 points of agreement.
 #:
-#: Being wrong here means reporting a gene loss or context change that is
-#: only a gap in an assembly, so the bar is still deliberately cautious;
-#: --show-all is there for the other view.
+#: Erring here means reporting a loss or context change that is only a
+#: gap, so the bar stays cautious. --show-all overrides it.
 DEFAULT_MIN_N50 = 60_000
 
 #: And above this many contigs, whatever the N50.
@@ -47,10 +45,10 @@ DEFAULT_MIN_N50 = 60_000
 #:     agree    1.000   0.999  0.996   0.999    0.985    0.968    0.979
 #:     worst    1.000   0.941  0.941   0.974    0.846    0.615    0.870
 #:
-#: Mean agreement stays at or above 0.985 to 150 contigs; past that both
-#: the mean and the worst case drop sharply. 150 also pairs sensibly with
-#: the 60 kb floor, where the median assembly has 108 contigs: a cap of
-#: 100 would make the contig rule bind before the N50 rule ever did.
+#: Mean agreement holds at or above 0.985 to 150 contigs; past that both
+#: the mean and the worst case drop sharply. 150 also sits right for the
+#: 60 kb floor, where the median assembly has 108 contigs -- a cap of 100
+#: would make the contig rule bind before the N50 rule ever did.
 DEFAULT_MAX_CONTIGS = 150
 
 

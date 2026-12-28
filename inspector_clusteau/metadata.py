@@ -1,8 +1,8 @@
 """Parsing and scanning PD's isolate metadata table.
 
-The run's amr.metadata.tsv is the single source for isolate metadata, AMR /
-stress / virulence genotypes and AST phenotypes. It is large, so it is read in
-one streaming pass that serves every consumer at once.
+amr.metadata.tsv holds isolate metadata, AMR/stress/virulence genotypes and
+AST phenotypes in one table. It is large, so it is read in a single
+streaming pass that serves every consumer at once.
 """
 
 from __future__ import annotations
@@ -39,8 +39,8 @@ def parse_genotypes(value: str | None) -> dict[str, str]:
 def parse_ast(value: str | None) -> dict[str, str]:
     """``"amikacin=I,polymyxin B=R"`` -> ``{'amikacin': 'I', ...}``.
 
-    Antibiotic names may contain spaces and hyphens, so the phenotype is split
-    from the right.
+    Antibiotic names can hold spaces and hyphens, so the split is from the
+    right.
     """
     if is_null(value):
         return {}
@@ -70,9 +70,9 @@ class ScanResult:
         """Elements carried by at least `threshold` of the whole group.
 
         Near-universal in an organism group means intrinsic, or near enough:
-        the species' own chromosomal beta-lactamase, efflux pumps and the
-        like. Their presence says nothing about this isolate, so they are
-        noise in a comparison against relatives of the same species.
+        the species' own chromosomal beta-lactamase, its efflux pumps. Their
+        presence says nothing about one isolate, so they are noise in a
+        comparison against relatives of the same species.
         """
         if not self.isolates or threshold > 1:
             return set()

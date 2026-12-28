@@ -1,7 +1,8 @@
-"""Find the closest NCBI Pathogen Detection relatives of a local genome.
+"""Find the closest relatives of a genome and compare what they carry.
 
-Compares metadata, AMRFinderPlus gene content and measured AST phenotypes.
-All data comes from the public NCBI FTP site.
+Relatives come from NCBI Pathogen Detection, AllTheBacteria or a directory
+of local assemblies. Compares metadata, AMRFinderPlus gene content, AST
+phenotypes where they exist, and mobile-element context.
 """
 
 from __future__ import annotations

@@ -4,13 +4,13 @@ from __future__ import annotations
 
 PD_RESULTS = "https://ftp.ncbi.nlm.nih.gov/pathogen/Results"
 
-#: Generic client name. Deliberately carries no personal contact details.
-USER_AGENT = "inspector-clusteau/2.0 (NCBI Pathogen Detection comparative tool)"
+# generic client name
+USER_AGENT = "inspector-clusteau"
 
-#: Values PD uses to mean "no data".
+# values for "no data" in NCBI-PD
 NULLS = frozenset({"", "NULL", "null", "-", "NA", "N/A"})
 
-#: Isolate metadata reported per relative, spelled as in PD's amr.metadata.tsv.
+# isolate metadata reported per relative, spelled as in PD's amr.metadata.tsv.
 META_FIELDS = (
     "target_acc", "asm_acc", "biosample_acc", "bioproject_acc",
     "scientific_name", "strain", "serovar", "collection_date",

@@ -1,4 +1,4 @@
-"""Running AMRFinderPlus on the query genome and reading its output."""
+"""Run AMRFinderPlus and read its output."""
 
 from __future__ import annotations
 
@@ -60,10 +60,10 @@ def run(query: Path, outdir: Path, *,
         cache: Path | None = None) -> list[AmrElement]:
     """Run AMRFinderPlus on a nucleotide FASTA and parse the results.
 
-    `label` names the genome in the log, since relatives go through here
-    too once mobile-element context is wanted. With `cache`, output for a
-    genome already annotated by the same tool, database and settings is
-    reused rather than recomputed.
+    `label` names the genome in the log; relatives come through here too once
+    mobile-element context is wanted. With `cache`, output for a genome
+    already annotated by the same tool, database and settings is read back
+    instead of recomputed.
     """
     outdir.mkdir(parents=True, exist_ok=True)
     out = outdir / "query_amrfinder.tsv"
@@ -92,7 +92,7 @@ def run(query: Path, outdir: Path, *,
         if proc.returncode != 0:
             raise ExternalToolError(
                 f"AMRFinderPlus failed:\n{proc.stderr.strip()}\n\n"
-                f"If it reports no valid database, set --amrfinder-db (or "
+                f"If it reports no valid database, set --afp-db (or "
                 f"the AMRFINDER_DB environment variable) to the data/latest "
                 f"directory.")
 
@@ -115,8 +115,8 @@ def run(query: Path, outdir: Path, *,
 def wanted(element: AmrElement, types: Sequence[str]) -> bool:
     """Whether this element is one of the kinds asked for.
 
-    A name matches either AMRFinderPlus's type or its subtype, so AMR takes
-    everything acquired while BIOCIDE takes just that part of STRESS.
+    A name matches AMRFinderPlus's type or its subtype: AMR takes everything
+    acquired, BIOCIDE takes only that part of STRESS.
     """
     if not types:
         return True

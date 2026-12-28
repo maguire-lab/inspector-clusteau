@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import random
+
 import pytest
 
+from inspector_clusteau import rng
 from inspector_clusteau.analysis import (
     best_clusters,
     group_by_cluster,
@@ -67,15 +70,32 @@ class TestRepresentatives:
         reps, _ = pick_representatives(by_cluster, limit=10)
         assert len(reps) == 1
 
-    def test_random_strategy_is_seed_stable(self):
+    def test_random_strategy_is_stable_for_one_seed(self):
         by_cluster = {f"c{i}": [iso(f"c{i}", f"T{i}")] for i in range(20)}
-        first = pick_representatives(by_cluster, limit=5, strategy="random",
-                                     seed=7)[0]
-        second = pick_representatives(by_cluster, limit=5, strategy="random",
-                                      seed=7)[0]
+        picked = []
+        for _ in range(2):
+            rng.use(7)
+            picked.append([r.asm_acc for r in pick_representatives(
+                by_cluster, limit=5, strategy="random")[0]])
+        assert picked[0] == picked[1]
+
+    def test_another_seed_picks_another_sample(self):
+        by_cluster = {f"c{i}": [iso(f"c{i}", f"T{i}")] for i in range(40)}
+        picked = []
+        for seed in (1, 2):
+            rng.use(seed)
+            picked.append([r.asm_acc for r in pick_representatives(
+                by_cluster, limit=5, strategy="random")[0]])
+        assert picked[0] != picked[1]
+
+    def test_caller_can_pass_its_own_generator(self):
+        by_cluster = {f"c{i}": [iso(f"c{i}", f"T{i}")] for i in range(20)}
+        first, second = (pick_representatives(
+            by_cluster, limit=5, strategy="random",
+            draw=random.Random(3))[0] for _ in range(2))
         assert [r.asm_acc for r in first] == [r.asm_acc for r in second]
 
-    def test_coverage_of_empty_group_does_not_divide_by_zero(self):
+    def test_empty_group_does_not_divide_by_zero(self):
         _, coverage = pick_representatives({}, limit=5)
         assert coverage.pct_clusters == 0.0
         assert coverage.pct_isolates == 0.0
@@ -116,7 +136,7 @@ class TestRanking:
                 AniHit("GCA_T3.1", 99.8, 99.0, 99.0)]
         assert best_clusters(hits, isolates, limit=5) == ["A", "B"]
 
-    def test_indistinguishable_flags_possible_self_match(self):
+    def test_indistinguishable_flags_self_match(self):
         isolates = {"GCA_T1.1": iso("PDS1", "T1"), "GCA_T2.1": iso("PDS1", "T2")}
         hits = [AniHit("GCA_T1.1", 100.0, 100.0, 100.0),
                 AniHit("GCA_T2.1", 99.5, 99.0, 99.0)]
@@ -160,7 +180,7 @@ class TestPhenotypes:
         assert tally.tested == 4
         assert tally.pct_resistant == pytest.approx(50.0)
 
-    def test_unrecognised_phenotype_counted_separately(self):
+    def test_unrecognised_phenotype_is_separate(self):
         (tally,) = summarise_ast({"T1": {"colistin": "ND"},
                                   "T2": {"colistin": "R"}})
         assert tally.other == {"ND": 1}

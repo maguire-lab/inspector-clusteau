@@ -1,7 +1,7 @@
 """Shared data model.
 
-Replaces the stringly-typed dicts that the original script passed around, so
-that field names are checked rather than spelled out at every use site.
+Dataclasses for the records passed between modules, in place of the
+stringly-typed dicts the original script used.
 """
 
 from __future__ import annotations
@@ -43,14 +43,20 @@ class AniHit:
 
 @dataclass(frozen=True)
 class Relative:
-    """A PD isolate ranked as a relative of the query."""
+    """A genome ranked as a relative of the query."""
 
     isolate: Isolate
     ani: float
     af_ref: float
     af_query: float
-    stage: str  # "screen" (stage 1) or "expand" (stage 2)
+    #: How it was found: "screen" or "expand" in PD's two stages,
+    #: "sketch" for AllTheBacteria, "local" for a file on this machine.
+    stage: str
     ref_name: str = ""
+    #: Which source offered it, as spelled in --source. Reported, because
+    #: a mixed run compares relatives that different databases describe
+    #: in different detail.
+    source: str = ""
 
     @property
     def asm_acc(self) -> str:
@@ -59,6 +65,10 @@ class Relative:
     @property
     def target_acc(self) -> str:
         return self.isolate.target_acc
+
+    @property
+    def biosample_acc(self) -> str:
+        return self.isolate.biosample_acc
 
     @property
     def pds_acc(self) -> str:
@@ -89,7 +99,7 @@ class AmrElement:
 
 @dataclass(frozen=True)
 class Recombinase:
-    """One proMGE recombinase profile hit on a called protein."""
+    """One recombinase or transposase profile hit on a called protein."""
 
     protein: str
     contig: str
@@ -98,6 +108,29 @@ class Recombinase:
     model: str
     subfamily: str
     mge_class: str
+    score: float
+    #: How `mge_class` was decided: the enzyme class settled it, context
+    #: markers named it, or nothing in range did and the type is
+    #: unresolved. Carried into the report so a reader can weigh the call
+    #: rather than take the element type on trust.
+    basis: str = ""
+
+
+@dataclass(frozen=True)
+class Marker:
+    """One context-marker hit: a phage structural or conjugation gene.
+
+    Not a mobility gene itself. These say what kind of element a nearby
+    recombinase belongs to, which its subfamily alone cannot.
+    """
+
+    protein: str
+    contig: str
+    start: int
+    stop: int
+    model: str
+    #: "phage" or "conjugation".
+    kind: str
     score: float
 
 
@@ -114,11 +147,14 @@ class Replicon:
 
 @dataclass(frozen=True)
 class GenomeMge:
-    """Recombinase and replicon annotation of one assembly."""
+    """Recombinase, marker and replicon annotation of one assembly."""
 
     accession: str
     replicons: Mapping[str, Replicon]
     recombinases: tuple[Recombinase, ...]
+    #: Phage and conjugation genes found, which is what lets an element be
+    #: typed. Empty on an annotation made before markers were searched.
+    markers: tuple[Marker, ...] = ()
 
 
 @dataclass(frozen=True)

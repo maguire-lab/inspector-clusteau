@@ -1,4 +1,4 @@
-"""Exception types. Library code raises; only the CLI decides how to exit."""
+"""Exception types. Library code raises them; the CLI sets the exit status."""
 
 from __future__ import annotations
 

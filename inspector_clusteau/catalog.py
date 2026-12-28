@@ -1,11 +1,10 @@
-"""AMRFinderPlus's reference gene catalogue, for classifying PD's symbols.
+"""AMRFinderPlus's gene catalogue, for classifying PD's symbols.
 
-AMRFinderPlus reports a type and subtype for everything it finds, so the
-query needs nothing from here. PD does not: its `stress_genotypes` column
-lumps biocide, metal, heat and acid resistance into one list of bare gene
-symbols. The catalogue that ships with the AMRFinderPlus database, `fam.tsv`,
-carries the subtype for each family, which is what lets a relative's biocide
-genes be told apart from its metal genes.
+PD's stress_genotypes column lumps biocide, metal, heat and acid resistance
+into one list of bare symbols. fam.tsv, which ships with the AMRFinderPlus
+database, gives the subtype per family, and that is what separates a
+relative's biocide genes from its metal genes. Query genes need none of
+this: AMRFinderPlus reports type and subtype directly.
 """
 
 from __future__ import annotations
@@ -63,10 +62,10 @@ def subtypes(database: Path | None) -> dict[str, str]:
 def classify(symbol: str, known: dict[str, str]) -> str:
     """The subtype of one symbol, falling back to its family.
 
-    PD reports some alleles at a finer grain than the catalogue names them:
-    `qacEdelta1` is a `qacE` family member and has no row of its own. The
-    longest catalogue symbol that begins the reported one is its family, so
-    `qacE` wins over `qac` and nothing matches by accident.
+    PD names some alleles more finely than the catalogue does: `qacEdelta1`
+    is a `qacE` family member with no row of its own. The family is the
+    longest catalogue symbol that begins the reported one, so `qacE` wins
+    over `qac`.
     """
     exact = known.get(symbol)
     if exact:

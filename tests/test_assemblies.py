@@ -116,14 +116,14 @@ class TestFetching:
 
 
 class TestUnavailable:
-    def test_withdrawn_accessions_are_skipped_not_fatal(self, tmp_path,
+    def test_withdrawn_accessions_are_skipped(self, tmp_path,
                                                         monkeypatch):
         fake = FakeDatasets(available={"GCA_1.1"})
         monkeypatch.setattr(subprocess, "run", fake)
         got = AssemblyCache(tmp_path).fetch(["GCA_1.1", "GCA_gone.1"])
         assert set(got) == {"GCA_1.1"}
 
-    def test_batch_with_nothing_available_is_not_an_error(self, tmp_path,
+    def test_empty_batch_is_not_an_error(self, tmp_path,
                                                           monkeypatch):
         fake = FakeDatasets(available=set())
         monkeypatch.setattr(subprocess, "run", fake)

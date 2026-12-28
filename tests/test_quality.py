@@ -65,22 +65,22 @@ class TestFragmented:
         q = quality.Quality("a", contigs=900, n50=250_000)
         assert "contigs" in q.fragmented()
 
-    def test_a_good_draft_is_not_fragmented(self):
+    def test_good_draft_is_not_fragmented(self):
         assert quality.Quality("a", contigs=42, n50=150_000).fragmented() == ""
 
-    def test_a_draft_just_above_the_floor_is_trusted(self):
+    def test_draft_just_above_the_floor_is_trusted(self):
         # p25 of PD Campylobacter. The validation study measured 98.3%
         # association agreement at N50 60 kb, so an assembly here is
         # good enough to argue from; the old 100 kb floor refused it.
         assert quality.Quality("a", contigs=28, n50=62_000).fragmented() == ""
 
-    def test_a_draft_below_the_measured_floor_is_flagged(self):
+    def test_draft_below_the_measured_floor_is_flagged(self):
         # At N50 30 kb agreement falls to 94.6%, which is where the
         # floor stops trusting an absence.
         assert "N50" in quality.Quality("a", contigs=90, n50=30_000
                                         ).fragmented()
 
-    def test_the_contig_cap_matches_the_n50_floor(self):
+    def test_contig_cap_matches_the_n50_floor(self):
         # At the 60 kb floor the median assembly has 108 contigs, so a
         # cap below that would bind before the N50 rule ever did.
         assert quality.Quality("a", contigs=108, n50=62_000
@@ -89,7 +89,7 @@ class TestFragmented:
         assert "contigs" in quality.Quality("a", contigs=200, n50=250_000
                                             ).fragmented()
 
-    def test_a_closed_genome_is_not_fragmented(self):
+    def test_closed_genome_is_not_fragmented(self):
         assert quality.Quality("a", contigs=1, n50=5_000_000).fragmented() == ""
 
     def test_thresholds_are_configurable(self):
@@ -107,21 +107,21 @@ def ctx(symbol, replicon, mge_class, genome="G", near_edge=False):
 
 
 class TestInconclusiveContext:
-    def test_a_fragmented_relative_makes_a_change_inconclusive(self):
+    def test_fragmented_relative_makes_a_change_inconclusive(self):
         q = {"x": ctx("x", "plasmid", "IS_Tn", "query")}
         rels = {"R1": {"x": ctx("x", "chromosome", "none", "R1")}}
         [d] = mge.compare(q, rels, {"R1": "N50 4,000 < 25,000"})
         assert d.verdict == "inconclusive"
         assert "fragmented" in d.caveat
 
-    def test_a_gene_near_a_contig_end_makes_it_inconclusive(self):
+    def test_gene_near_a_contig_end_makes_it_inconclusive(self):
         q = {"x": ctx("x", "unplaced", "none", "query", near_edge=True)}
         rels = {"R1": {"x": ctx("x", "plasmid", "IS_Tn", "R1")}}
         [d] = mge.compare(q, rels, {})
         assert d.verdict == "inconclusive"
         assert "contig end" in d.caveat
 
-    def test_show_all_keeps_the_firm_verdict_but_keeps_the_caveat(self):
+    def test_show_all_keeps_the_verdict_and_the_caveat(self):
         q = {"x": ctx("x", "plasmid", "IS_Tn", "query")}
         rels = {"R1": {"x": ctx("x", "chromosome", "none", "R1")}}
         [d] = mge.compare(q, rels, {"R1": "N50 4,000 < 25,000"},
@@ -136,27 +136,27 @@ class TestInconclusiveContext:
         assert d.verdict == "different"
         assert d.caveat == ""
 
-    def test_a_matching_context_is_never_downgraded(self):
+    def test_matching_context_is_never_downgraded(self):
         q = {"x": ctx("x", "plasmid", "IS_Tn", "query")}
         rels = {"R1": {"x": ctx("x", "plasmid", "IS_Tn", "R1")}}
         [d] = mge.compare(q, rels, {"R1": "N50 1,000 < 25,000"})
         assert d.verdict == "same"
         assert d.caveat == ""
 
-    def test_query_only_is_inconclusive_against_fragmented_relatives(self):
+    def test_query_only_inconclusive_if_relatives_fragmented(self):
         q = {"new": ctx("new", "plasmid", "IS_Tn", "query")}
         [d] = mge.compare(q, {"R1": {}}, {"R1": "900 contigs > 500"})
         assert d.verdict == "inconclusive"
 
 
 class TestContextNearEdge:
-    def test_a_gene_far_from_both_ends_is_not_near_an_edge(self):
+    def test_gene_far_from_both_ends_is_not_near_an_edge(self):
         g = GenomeMge("G", {"c1": Replicon("c1", 100_000, "chromosome", "")}, ())
         [c] = mge.contexts(g, [AmrElement(symbol="x", contig="c1",
                                           start=50_000, stop=51_000)])
         assert not c.near_edge
 
-    def test_a_gene_against_a_contig_end_is_near_an_edge(self):
+    def test_gene_against_a_contig_end_is_near_an_edge(self):
         g = GenomeMge("G", {"c1": Replicon("c1", 6_000, "unplaced", "")}, ())
         [c] = mge.contexts(g, [AmrElement(symbol="x", contig="c1",
                                           start=200, stop=1_200)])
@@ -164,17 +164,17 @@ class TestContextNearEdge:
 
 
 class TestAmrCaveats:
-    def test_a_gain_is_doubtful_when_relatives_lacking_it_are_fragmented(self):
+    def test_gain_doubtful_when_relatives_are_fragmented(self):
         [v] = verdicts({"newgene"}, {"R1": {}}, 1, {"R1": "900 contigs > 500"})
         assert v.verdict == "query_unique"
         assert not v.confident
         assert "fragmented" in v.caveat
 
-    def test_a_gain_is_firm_when_those_relatives_are_good(self):
+    def test_gain_is_firm_when_those_relatives_are_good(self):
         [v] = verdicts({"newgene"}, {"R1": {}}, 1, {"R1": ""})
         assert v.confident
 
-    def test_a_loss_is_doubtful_when_the_query_is_fragmented(self):
+    def test_loss_is_doubtful_when_the_query_is_fragmented(self):
         # One relative of two carries it, so this is relative_only rather
         # than the universal-in-relatives verdict.
         [v] = verdicts(set(), {"R1": {"tet(A)": "1"}, "R2": {}}, 2, {},
@@ -183,13 +183,13 @@ class TestAmrCaveats:
         assert not v.confident
         assert "N50" in v.caveat
 
-    def test_a_gene_in_every_relative_but_not_the_query_is_also_doubtful(self):
+    def test_absent_from_the_query_is_doubtful_too(self):
         [v] = verdicts(set(), {"R1": {"tet(A)": "1"}}, 1, {},
                        "N50 3,000 < 25,000")
         assert v.verdict == "absent_from_query_universal_in_relatives"
         assert not v.confident
 
-    def test_a_shared_gene_is_firm_however_poor_the_assemblies(self):
+    def test_shared_gene_is_firm_however_poor_the_assemblies(self):
         [v] = verdicts({"tet(A)"}, {"R1": {"tet(A)": "1"}}, 1,
                        {"R1": "900 contigs > 500"}, "N50 1,000 < 25,000")
         assert v.verdict == "shared_all"
@@ -200,7 +200,7 @@ class TestCoreElements:
     def _result(self, counts, isolates):
         return ScanResult(gene_isolates=Counter(counts), isolates=isolates)
 
-    def test_a_near_universal_element_is_core(self):
+    def test_near_universal_element_is_core(self):
         r = self._result({"fosA": 980, "blaKPC-2": 12}, 1000)
         assert r.core_elements(0.95) == {"fosA"}
 
@@ -210,15 +210,15 @@ class TestCoreElements:
     def test_just_below_the_threshold_does_not(self):
         assert self._result({"x": 949}, 1000).core_elements(0.95) == set()
 
-    def test_the_threshold_is_configurable(self):
+    def test_threshold_is_configurable(self):
         r = self._result({"x": 600}, 1000)
         assert r.core_elements(0.95) == set()
         assert r.core_elements(0.5) == {"x"}
 
-    def test_an_empty_group_hides_nothing(self):
+    def test_empty_group_hides_nothing(self):
         assert self._result({}, 0).core_elements(0.95) == set()
 
-    def test_a_threshold_above_one_hides_nothing(self):
+    def test_threshold_above_one_hides_nothing(self):
         assert self._result({"x": 1000}, 1000).core_elements(1.5) == set()
 
 
@@ -260,20 +260,20 @@ class TestFigureUncertainty:
         return figure.TipAnnotation(label="x", elements=set(elements),
                                     is_query=is_query)
 
-    def test_a_present_gene_is_never_in_doubt(self):
+    def test_present_gene_is_never_in_doubt(self):
         # "Still show genes present in fragmented genomes."
         ann = self._ann({"tet(O)"})
         assert not figure._unsure("tet(O)", ann, "N50 1,000 < 100,000")
 
-    def test_an_absence_in_a_fragmented_assembly_is_in_doubt(self):
+    def test_absence_in_a_fragmented_assembly_is_in_doubt(self):
         ann = self._ann({"tet(O)"})
         assert figure._unsure("blaOXA-61", ann, "N50 1,000 < 100,000")
 
-    def test_an_absence_in_a_good_assembly_is_a_real_absence(self):
+    def test_absence_in_a_good_assembly_is_a_real_absence(self):
         ann = self._ann({"tet(O)"})
         assert not figure._unsure("blaOXA-61", ann, "")
 
-    def test_the_cell_colour_is_unchanged_by_fragmentation(self):
+    def test_cell_colour_is_unchanged_by_fragmentation(self):
         # Hatching is an overlay; the state still says what is carried.
         ann = self._ann({"tet(O)"})
         assert figure._cell_state("tet(O)", ann, set()) == figure._GAINED_I

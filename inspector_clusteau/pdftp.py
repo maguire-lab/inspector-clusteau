@@ -1,8 +1,8 @@
 """Pathogen Detection resources on the NCBI FTP site.
 
-Everything this tool needs is published here as flat files. The run's
-amr.metadata.tsv carries the isolate metadata, the AMR/stress/virulence
-genotype summaries and the AST phenotypes in a single table.
+Everything needed is published as flat files. The run's amr.metadata.tsv
+carries isolate metadata, the AMR/stress/virulence genotype summaries and
+the AST phenotypes in one table.
 """
 
 from __future__ import annotations
@@ -86,9 +86,8 @@ def cluster_tree(session: requests.Session, group: str, pds_acc: str,
                  cache: Path) -> Path | None:
     """Newick tree and VCF bundle for one SNP cluster, if published.
 
-    Bundles scale with cluster size: a few kB for a small cluster, but hundreds
-    of MB for one with thousands of members, so the result is cached and
-    later runs against the same cluster reuse it.
+    Bundles scale with cluster size, from a few kB to hundreds of MB for
+    thousands of members, so the result is cached.
     """
     base = f"{PD_RESULTS}/{group}/latest_snps/SNP_trees/"
     try:

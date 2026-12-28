@@ -17,7 +17,8 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Bio-Informatics",
     "Programming Language :: Python :: 3",
 ]
-dependencies = ["requests>=2.25", "biopython>=1.80", "matplotlib>=3.5"]
+dependencies = ["requests>=2.25", "biopython>=1.80", "matplotlib>=3.5",
+                "pyrodigal>=3.0", "pyhmmer>=0.10.15"]
 
 [project.optional-dependencies]
 dev = ["pytest>=7", "mypy>=1.0", "ruff>=0.4"]
@@ -36,6 +37,11 @@ inspector_clusteau = ["py.typed"]
 # pixi: one lockfile covering the Python package and the external tools.
 # skani and AMRFinderPlus come from bioconda, so `pixi install` is the whole
 # setup; no separate conda environment or manual PATH juggling.
+#
+# Gene calling and profile search run in-process through pyrodigal and
+# pyhmmer, so neither prodigal nor hmmer is listed here. HMMER still arrives
+# as an AMRFinderPlus dependency (it declares hmmer >=3.2), but nothing in
+# this package shells out to it.
 # --------------------------------------------------------------------------
 [tool.pixi.workspace]
 channels = ["conda-forge", "bioconda"]
@@ -47,10 +53,10 @@ requests = ">=2.25"
 skani = ">=0.2"
 ncbi-amrfinderplus = ">=4.0"
 ncbi-datasets-cli = ">=16"
-prodigal = ">=2.6"
-hmmer = ">=3.3"
 biopython = ">=1.88,<2"
 matplotlib = ">=3.11.2,<4"
+pyrodigal = ">=3.0"
+pyhmmer = ">=0.10.15"
 
 [tool.pixi.pypi-dependencies]
 inspector-clusteau = { path = ".", editable = true }

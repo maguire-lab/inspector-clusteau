@@ -61,6 +61,9 @@ class Results:
     coverage: Coverage | None = None
     ranked: Sequence[Relative] = ()
     expanded_clusters: Sequence[str] = ()
+    #: Whether a source that publishes AST was searched at all. Without
+    #: one, the phenotype section has nothing to say and is left out.
+    ast_known: bool = False
     relative_ast: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
     cluster_ast: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
     cluster_of: Mapping[str, str] = field(default_factory=dict)
@@ -73,7 +76,6 @@ class Results:
     mge_contexts: Mapping[str, Mapping[str, MgeContext]] = field(
         default_factory=dict)
     mge_genomes: Mapping[str, GenomeMge] = field(default_factory=dict)
-    mge_window: int = 0
     #: Why each MGE-annotated genome cannot be argued from by absence,
     #: keyed as mge_contexts is (assembly accession, and "query").
     mge_fragmented: Mapping[str, str] = field(default_factory=dict)
@@ -81,6 +83,9 @@ class Results:
     #: argument from absence. Empty string for one that can.
     fragmented: Mapping[str, str] = field(default_factory=dict)
     query_caveat: str = ""
+    #: How the ANI column was arrived at, where that needs saying. A
+    #: pooled run re-measures every candidate onto one scale.
+    ani_note: str = ""
     show_all: bool = False
     #: Where the results went, so the file list can name what was written.
     outdir: Path = Path()
@@ -117,6 +122,7 @@ def _relative_rows(r: Results) -> list[dict[str, object]]:
             "target_acc": target,
             "PDS_acc": relative.pds_acc,
             "stage": relative.stage,
+            "source": relative.source,
             "ANI": f"{relative.ani:.4f}",
             "ANI_distance": f"{100.0 - relative.ani:.4f}",
             "AF_query": f"{relative.af_query:.2f}",
@@ -135,8 +141,9 @@ def _relative_rows(r: Results) -> list[dict[str, object]]:
     return rows
 
 
-_RELATIVE_CORE = ("asm_acc", "target_acc", "PDS_acc", "stage", "ANI",
-                  "ANI_distance", "AF_query", "AF_ref", "n_amr_elements",
+_RELATIVE_CORE = ("asm_acc", "target_acc", "PDS_acc", "stage", "source",
+                  "ANI", "ANI_distance", "AF_query", "AF_ref",
+                  "n_amr_elements",
                   "shared_with_query", "query_only", "relative_only",
                   "jaccard", "has_ast")
 _MATRIX_CORE = ("element_symbol", "in_query", "n_relatives_with", "type",
@@ -176,8 +183,8 @@ def _write_ast(r: Results, outdir: Path) -> None:
     """One AST table: measured phenotype per antibiotic, relatives first.
 
     Cluster columns give the same antibiotic across the relatives' whole
-    clusters, which is usually a much larger sample, so a thin relative
-    tally can be read in context.
+    clusters, usually a much larger sample, so a thin relative tally can be
+    read in context.
     """
     relatives = {t.antibiotic: t for t in summarise_ast(r.relative_ast)}
     clusters = {t.antibiotic: t for t in summarise_ast(r.cluster_ast)}
@@ -212,8 +219,8 @@ def write_tables(r: Results, outdir: Path,
               list(_RELATIVE_CORE) + [f for f in META_FIELDS
                                       if f not in ("target_acc", "asm_acc")],
               _relative_rows(r))
-    # One AMR comparison, carrying the annotation the qualifier matrix used
-    # to hold, so it stands alone without the matrix beside it.
+    # One AMR comparison, carrying the annotation the qualifier matrix
+    # used to hold, so it reads without the matrix beside it.
     write_tsv(outdir / "amr_comparison.tsv",
               ("element_symbol", "verdict", "confidence", "caveat",
                "in_query", "n_relatives_with", "n_relatives",
@@ -247,8 +254,8 @@ def write_tables(r: Results, outdir: Path,
 # --------------------------------------------------------------------------
 # Plain-text report
 #
-# Deliberately terse: the TSVs hold the full data, so this is a summary to
-# read at a glance, not a document. No markup, one fact per line.
+# Terse on purpose. The TSVs hold the data; this is for reading at a
+# glance. No markup, one fact per line.
 # --------------------------------------------------------------------------
 
 def _top_values(values: Sequence[str], top: int = 3) -> str:
@@ -256,7 +263,10 @@ def _top_values(values: Sequence[str], top: int = 3) -> str:
     counts = Counter(v for v in values if not is_null(v))
     if not counts:
         return ""
-    parts = [f"{value} ({n})" for value, n in counts.most_common(top)]
+    # Commonest first; an equal count is settled by the value, so the
+    # line does not depend on the order the relatives came back in.
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    parts = [f"{value} ({n})" for value, n in ranked[:top]]
     if len(counts) > top:
         parts.append(f"+{len(counts) - top} more")
     return ", ".join(parts)
@@ -292,6 +302,8 @@ def _relatives(r: Results, rows: Sequence[Mapping[str, object]],
     out.append("")
     aligned = f" of {len(r.ranked)} aligned" if r.ranked else ""
     out.append(f"relatives ({len(rows)}{aligned})")
+    if r.ani_note:
+        out.append(f"  {r.ani_note}")
     # ATB ranks by sketch ANI and reports no alignment fraction, so the
     # column is shown only when something filled it in.
     has_af = any(float(str(row["AF_query"]) or 0) for row in rows)
@@ -370,6 +382,10 @@ def _genes(r: Results, rows: Sequence[Mapping[str, object]],
 
 def _phenotypes(r: Results, out: list[str]) -> None:
     """Measured AST for the relatives, summarised. No inference from genotype."""
+    if not r.ast_known:
+        # No source searched publishes phenotypes, so there is nothing to
+        # report and nothing missing either.
+        return
     tallies = summarise_ast(r.relative_ast)
     out.append("")
     out.append(f"ast  relatives {len(r.relative_ast)}/{len(r.relatives)} "
@@ -427,10 +443,11 @@ def _write_mge(r: Results, outdir: Path) -> None:
                for c in sorted(found.values(), key=lambda c: c.symbol)])
     write_tsv(nested / "recombinases.tsv",
               ("genome", "protein", "contig", "start", "stop", "subfamily",
-               "mge_class", "mge_types", "profile", "score"),
+               "mge_class", "mge_basis", "mge_types", "profile", "score"),
               [{"genome": g.accession, "protein": h.protein,
                 "contig": h.contig, "start": h.start, "stop": h.stop,
                 "subfamily": h.subfamily, "mge_class": h.mge_class,
+                "mge_basis": h.basis,
                 # Every type this subfamily could belong to, not just the
                 # one the comparison keys on.
                 "mge_types": "|".join(mge.mge_types(h.subfamily)),
@@ -445,54 +462,86 @@ def _write_mge(r: Results, outdir: Path) -> None:
                if p.kind != "unplaced"])
 
 
-def _recombinase_types(r: Results, out: list[str]) -> None:
-    """Which MGE types each recombinase subfamily found points to.
+#: How each subfamily's enzyme class reads in the report.
+_ENZYME_NAMES = {
+    "huh_y1": "HUH relaxase/transposase",
+    "huh_y2": "HUH relaxase/transposase",
+    "ser_tn": "serine recombinase",
+    "ser_ce": "serine recombinase",
+    "ser_lsr": "serine recombinase (large)",
+    "tyr_rec": "tyrosine recombinase",
+    "dde_tnp": "DDE transposase",
+    "intI": "integron integrase",
+    "cas1": "cas1",
+}
 
-    proMGE maps a subfamily to one MGE type or, where the recombinase
-    serves several, to the set it could belong to; it separates those by
-    the genes flanking the recombinase, which this tool does not look for.
-    Reporting the set keeps the ambiguity visible instead of asserting one.
+
+def _recombinase_types(r: Results, out: list[str]) -> None:
+    """Each subfamily found, its enzyme class, and how its type was decided.
+
+    The type is not read off the subfamily. Where the enzyme settles it (a
+    DDE transposase is an IS or a Tn, an intI defines an integron) it is
+    stated. Otherwise it comes from phage structural genes or conjugation
+    machinery near the recombinase, and where neither is in range it is
+    left unresolved. This block says which of those happened.
     """
     found: Counter[str] = Counter()
     in_query: Counter[str] = Counter()
+    basis: dict[str, Counter[str]] = {}
     for name, genome in r.mge_genomes.items():
         for hit in genome.recombinases:
             found[hit.subfamily] += 1
+            basis.setdefault(hit.subfamily, Counter())[hit.mge_class] += 1
             if name == "query":
                 in_query[hit.subfamily] += 1
     if not found:
         return
 
     out.append("")
-    out.append("  recombinase subfamilies found, and the MGE types proMGE "
-               "associates with each")
+    out.append("  recombinase subfamilies found, and the element types the "
+               "evidence supports")
     width = max(len(s) for s in found)
     for subfamily, total in found.most_common():
-        types = mge.mge_types(subfamily)
-        shown = " or ".join(types) if types else "unclassified"
+        classes = basis.get(subfamily, Counter())
+        shown = ", ".join(
+            f"{kind} x{n}" if n > 1 else kind
+            for kind, n in classes.most_common())
+        enzyme = _ENZYME_NAMES.get(subfamily, "recombinase")
         here = f", {in_query[subfamily]} in the query" if in_query[subfamily] \
             else ""
-        out.append(f"    {subfamily:<{width}}  {shown}"
+        out.append(f"    {subfamily:<{width}}  {enzyme}"
                    f"  ({total} hit{'s' if total != 1 else ''}{here})")
-    if any(len(mge.mge_types(s)) > 1 for s in found):
-        out.append("    \"or\" means proMGE separates those types by the "
-                   "genes flanking the")
-        out.append("    recombinase (phage structural genes, conjugation "
-                   "machinery), which")
-        out.append("    this tool does not look for.")
+        out.append(f"    {'':<{width}}  -> {shown}")
+    if any(c == mge.UNRESOLVED for counts in basis.values() for c in counts):
+        out.append(f"    \"{mge.UNRESOLVED}\" means the recombinase is real "
+                   "but no phage structural gene")
+        out.append("    or conjugation machinery sits within "
+                   f"{mge.MARKER_WINDOW:,} bp of it, so the kind of")
+        out.append("    element around it is not established here.")
+
+    markers: Counter[str] = Counter()
+    for genome in r.mge_genomes.values():
+        for found_marker in genome.markers:
+            markers[found_marker.kind] += 1
+    if markers:
+        parts = ", ".join(f"{n} {kind}" for kind, n in markers.most_common())
+        out.append(f"    context markers found: {parts}")
 
 
 def _potential_mges(r: Results, out: list[str]) -> None:
     """The query's AMR genes grouped by the element they sit on.
 
-    One group is one recombinase and the AMR genes within the window of
-    it: the smallest thing this evidence can call a potential MGE. For
-    each, whether a relative is inferred to carry the same association --
-    the same genes, by the same kind of recombinase, on the same kind of
+    A group is one recombinase and the AMR genes within its window: the
+    smallest thing this evidence can call a potential MGE. For each,
+    whether a relative is inferred to carry the same association, meaning
+    the same genes by the same kind of recombinase on the same kind of
     replicon. Inference, not observation: no element boundary is resolved,
     so this says the pieces co-occur, not that they are one element.
     """
     query = r.mge_contexts.get("query", {})
+    query_genome = r.mge_genomes.get("query")
+    query_hits = {h.protein: h for h in query_genome.recombinases} \
+        if query_genome else {}
     groups: dict[tuple[str, str], list[MgeContext]] = {}
     for context in query.values():
         if not context.recombinase:
@@ -515,8 +564,13 @@ def _potential_mges(r: Results, out: list[str]) -> None:
             groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
         genes = sorted(c.symbol for c in found)
         first = found[0]
-        types = mge.mge_types(first.subfamily)
-        shown = " or ".join(types) if types else first.mge_class
+        # The type the evidence supports, with how it was reached. Where
+        # the context is silent this reads "Unresolved", which is the
+        # point: the element is real and its kind is not established.
+        hit = query_hits.get(protein)
+        shown = first.mge_class
+        if hit is not None and hit.basis:
+            shown = f"{hit.mge_class}  ({hit.basis})"
         out.append("")
         out.append(f"    {first.replicon} {contig}, {first.subfamily} "
                    f"recombinase {protein}")
@@ -566,8 +620,13 @@ def _mobile(r: Results, out: list[str]) -> None:
     annotated = len(r.mge_contexts) - 1   # the query is in there too
     hits = sum(len(g.recombinases) for g in r.mge_genomes.values())
     out.append("")
-    out.append(f"mobile-element context (proMGE recombinases, "
-               f"{r.mge_window:,} bp window)")
+    # How near a recombinase has to be depends on what it is, so the
+    # distances are spelled out rather than summarised as one number.
+    reach = ("window by element type: "
+             f"{mge.SUBFAMILY_WINDOWS['dde_tnp'] // 1000} kb IS/Tn, "
+             f"{mge.SUBFAMILY_WINDOWS['intI'] // 1000} kb integron "
+             f"and conjugative, {mge.DEFAULT_WINDOW // 1000} kb else")
+    out.append(f"mobile-element context ({reach})")
     out.append(f"  {hits} recombinase hits across the query and {annotated} "
                f"relatives")
 
@@ -601,11 +660,14 @@ def _mobile(r: Results, out: list[str]) -> None:
                        f"{d.relative_contexts}")
             out.append(f"    {'':<22} {d.caveat}")
     out.append("")
-    out.append("  proMGE's published profiles cover HUH relaxases, serine")
-    out.append("  recombinases and cas1 only: there are no tyrosine")
-    out.append("  recombinase models, so a gene with no hit nearby may still")
-    out.append("  be mobile. Plasmid calls marked plasmid-like are a")
-    out.append("  heuristic on draft assemblies, not a replicon typing.")
+    # proMGE's own set has no tyrosine recombinase and no DDE
+    # transposase; the Pfam and IntegronFinder profiles cover both, but
+    # the search is still a profile search, not an element caller.
+    out.append("  A recombinase profile hit is evidence of an element, not")
+    out.append("  a boundary: nothing here says where the element starts or")
+    out.append("  ends, so a gene with no hit nearby may still be mobile.")
+    out.append("  Plasmid calls marked plasmid-like are a heuristic on")
+    out.append("  draft assemblies, not a replicon typing.")
 
 
 def _core(r: Results, out: list[str]) -> None:

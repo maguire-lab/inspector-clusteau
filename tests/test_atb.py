@@ -22,7 +22,7 @@ SAMEA2\tKlebsiella pneumoniae\t60000\t320\t5100000\tKenya\t2020-03\thttps://x/SA
 """
 
 class TestRowParsing:
-    def test_a_tsv_becomes_dicts(self):
+    def test_tsv_becomes_dicts(self):
         rows = atb._rows(QUERY_TSV)
         assert len(rows) == 2
         assert rows[0]["sample_accession"] == "SAMEA1"
@@ -31,7 +31,7 @@ class TestRowParsing:
     def test_empty_output_is_no_rows(self):
         assert atb._rows("") == []
 
-    def test_a_header_with_no_rows_is_no_rows(self):
+    def test_header_with_no_rows_is_no_rows(self):
         assert atb._rows("sample_accession\tani\n") == []
 
 
@@ -62,14 +62,13 @@ class TestSketchQuery:
         best = atb.sketch_query(Path("q.fa"), Path("/cache"))[0]
         assert best.ani == 99.95
         assert best.n50 == 310000
-        assert best.mlst_st == "258"
         assert best.species == "Klebsiella pneumoniae"
 
-    def test_a_row_with_no_sample_is_skipped(self, monkeypatch):
+    def test_row_with_no_sample_is_skipped(self, monkeypatch):
         self._patch(monkeypatch, "sample_accession\tani\n\t99.0\n")
         assert atb.sketch_query(Path("q.fa"), Path("/cache")) == []
 
-    def test_an_unparsable_ani_does_not_crash(self, monkeypatch):
+    def test_unparsable_ani_does_not_crash(self, monkeypatch):
         self._patch(monkeypatch, "sample_accession\tani\nSAMEA9\tNA\n")
         assert atb.sketch_query(Path("q.fa"), Path("/cache"))[0].ani == 0.0
 
@@ -89,17 +88,40 @@ class TestMetadata:
         assert atb.metadata([], Path("/cache")) == {}
 
 
+class TestDownloadFanOut:
+    """--threads is a CPU budget; it must not become 64 open sockets."""
+
+    def _call(self, tmp_path, monkeypatch, parallel):
+        seen = []
+        monkeypatch.setattr(atb, "_run",
+                            lambda argv, *a, **k: seen.append(argv))
+        atb.download({"SAMEA1": {"aws_url": "s3://b/SAMEA1.fa.gz"}},
+                     tmp_path, Path("/cache"), parallel=parallel)
+        [argv] = seen
+        return int(argv[argv.index("--parallel") + 1])
+
+    def test_modest_budget_is_passed_through(self, tmp_path, monkeypatch):
+        assert self._call(tmp_path, monkeypatch, 8) == 8
+
+    def test_large_budget_is_capped(self, tmp_path, monkeypatch):
+        assert self._call(tmp_path, monkeypatch,
+                          64) == atb.MAX_PARALLEL_DOWNLOADS
+
+    def test_no_budget_still_downloads(self, tmp_path, monkeypatch):
+        assert self._call(tmp_path, monkeypatch, 0) == 1
+
+
 class TestPresent:
-    def test_a_downloaded_assembly_is_found(self, tmp_path):
+    def test_downloaded_assembly_is_found(self, tmp_path):
         (tmp_path / "SAMEA1.fa.gz").write_bytes(b"x")
         assert atb._present(["SAMEA1"], tmp_path) == {
             "SAMEA1": tmp_path / "SAMEA1.fa.gz"}
 
-    def test_an_empty_file_does_not_count(self, tmp_path):
+    def test_empty_file_does_not_count(self, tmp_path):
         (tmp_path / "SAMEA1.fa.gz").write_bytes(b"")
         assert atb._present(["SAMEA1"], tmp_path) == {}
 
-    def test_a_missing_assembly_is_absent(self, tmp_path):
+    def test_missing_assembly_is_absent(self, tmp_path):
         assert atb._present(["SAMEA1"], tmp_path) == {}
 
 
@@ -112,7 +134,7 @@ class TestTriangleParsing:
         assert names == ["A", "B", "C"]
         assert rows == [[0.0], [0.5, 0.0], [2.1, 2.0, 0.0]]
 
-    def test_an_unknown_label_falls_back_to_the_file_name(self, tmp_path):
+    def test_unknown_label_falls_back_to_file_name(self, tmp_path):
         out = tmp_path / "t.txt"
         out.write_text("1\n/elsewhere/x.fa\n")
         names, _ = ani._read_triangle(out, {})
@@ -142,7 +164,7 @@ class TestNeighbourJoining:
         tree = phylo.neighbour_joining(*self.MATRIX)
         assert all((c.branch_length or 0) >= 0 for c in tree.find_clades())
 
-    def test_the_closest_pair_are_neighbours(self):
+    def test_closest_pair_are_neighbours(self):
         tree = phylo.neighbour_joining(*self.MATRIX)
         # B and C are 0.4 apart, far closer than anything else.
         parents = {t.name: tree.get_path(t)[-2] for t in tree.get_terminals()}
@@ -156,19 +178,19 @@ class TestNeighbourJoining:
 class TestEnsureReady:
     """A first query downloads what it needs; later ones do not."""
 
-    def test_the_data_dir_sits_under_the_cache(self, tmp_path):
+    def test_data_dir_sits_under_the_cache(self, tmp_path):
         assert atb.data_dir(tmp_path) == tmp_path / "atb" / "data"
 
     def test_missing_tables_are_reported(self, tmp_path):
         assert set(atb._have_tables(tmp_path)) == set(atb.CORE_TABLES)
 
-    def test_a_present_table_is_not_refetched(self, tmp_path):
+    def test_present_table_is_not_refetched(self, tmp_path):
         where = atb.data_dir(tmp_path)
         where.mkdir(parents=True)
         (where / "assembly.parquet").write_bytes(b"x")
         assert "assembly.parquet" not in atb._have_tables(tmp_path)
 
-    def test_the_amr_table_is_never_wanted(self):
+    def test_amr_table_is_never_wanted(self):
         # 1.2 GB that expands to ~35 GB of indexes, and it carries no
         # coordinates; relatives are called locally instead.
         assert "amrfinderplus.parquet" not in atb.CORE_TABLES
@@ -180,7 +202,7 @@ class TestEnsureReady:
         (where / atb.ENA_TABLES[-1]).write_bytes(b"x")
         assert atb._have_ena(tmp_path)
 
-    def test_the_sketch_index_needs_both_halves(self, tmp_path):
+    def test_sketch_index_needs_both_halves(self, tmp_path):
         where = atb.data_dir(tmp_path)
         where.mkdir(parents=True)
         (where / "atb.skm").write_bytes(b"x")
@@ -188,7 +210,7 @@ class TestEnsureReady:
         (where / "atb.skd").write_bytes(b"x")
         assert atb._have_sketch(tmp_path)
 
-    def test_a_ready_cache_downloads_nothing(self, tmp_path, monkeypatch):
+    def test_ready_cache_downloads_nothing(self, tmp_path, monkeypatch):
         where = atb.data_dir(tmp_path)
         where.mkdir(parents=True)
         for table in (*atb.CORE_TABLES, atb.ENA_TABLES[0]):
@@ -206,11 +228,11 @@ class TestEnsureReady:
 class TestAniScaling:
     """atb reports identity as a fraction; the rest of the tool uses percent."""
 
-    def test_a_fraction_becomes_a_percentage(self):
+    def test_fraction_becomes_a_percentage(self):
         assert atb._percent("1.0000") == 100.0
         assert atb._percent("0.9981") == pytest.approx(99.81)
 
-    def test_a_percentage_is_left_alone(self):
+    def test_percentage_is_left_alone(self):
         # Were atb ever to report percent, 99.81 must not become 9981.
         assert atb._percent("99.81") == pytest.approx(99.81)
 
@@ -226,7 +248,7 @@ class TestNeededTables:
                "/cache/atb/data: run.parquet, ena_20250506.parquet\n\n"
                "These filters require additional tables.")
 
-    def test_the_named_tables_are_extracted(self):
+    def test_named_tables_are_extracted(self):
         assert atb._needed_tables(self.MESSAGE) == [
             "run.parquet", "ena_20250506.parquet"]
 
@@ -235,5 +257,5 @@ class TestNeededTables:
             "Error: missing parquet table(s) in /d: run.parquet") == [
                 "run.parquet"]
 
-    def test_an_unrelated_error_names_nothing(self):
+    def test_unrelated_error_names_nothing(self):
         assert atb._needed_tables("Error: database is corrupt") == []

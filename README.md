@@ -4,43 +4,46 @@
 
 [![CI](https://github.com/maguire-lab/inspector-clusteau/actions/workflows/ci.yml/badge.svg)](https://github.com/maguire-lab/inspector-clusteau/actions/workflows/ci.yml)
 
-Find the closest **NCBI Pathogen Detection** (default) or **AllTheBacteria** relatives of a local query genome,
-then summarise what is known about them: where and when they were collected,
-how their resistance genes compare with the query's (and their MGE and contig-context), 
-and any measured antimicrobial susceptibility (AST) phenotypes they carry.
+Find the closest N (default 10) relatives of a query genome (or genomes) in **NCBI Pathogen
+Detection** (default), **AllTheBacteria**, **your own assemblies**, or any
+combination of the three, then summarise how they relate to one another, where and when they were collected (if available), and how their resistomes compare (including contig-linkage and optional mobile genetic element-context comparison of the AMR genes).
 
-***Note:** if you need this routinely and in near real-time, the better route is
-to upload your bacterial data to NCBI and request inclusion in Pathogen
-Detection, which then does the clustering for you. See this
+***Note:** if you need this routinely and in near real-time, the easier route is
+to just regularly upload your bacterial data to NCBI and request inclusion in Pathogen
+Detection, which automatically performs some of these comparisons and allows you to create alerts. See this
 [page](https://www.ncbi.nlm.nih.gov/pathogens/submit-data/) for details.*
 
-`inspector-clusteau` primarily acts as an interface/query tool built on top of NCBI Pathogen Detection FTP, 
-NCBI datasets tools, and/or the AllTheBacteria-cli tool:
+`inspector-clusteau` is primarily an interface/query tool built on top of the [NCBI Pathogen Detection FTP](https://ftp.ncbi.nlm.nih.gov/pathogen/Results/), [NCBI dataset](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/reference-docs/command-line/datasets/), and/or the [AllTheBacteria-cli](https://github.com/AllTheBacteria/atb-cli) tool and their respective databases. As these sources provide different indexing/datasets the approach to searching them for relatives also varies by source:
 
-For NCBI Pathogen Detection source:
-1. Download one representative genome from each PD cluster in the organism
-   group. The representative is the lowest assembly accession in the cluster,
-   so a run is reproducible; `--max-candidates` subsamples the clusters and
-   `--rep-strategy` decides which ones are kept.
-2. Use `skani` to find the cluster representatives closest to the query (by default batched to keep memory usage ~4GB)
-3. Download every genome in the best-matching cluster, or clusters where the
-   top hits tie, together with that cluster's SNP phylogeny, isolate metadata
-   and PD's own AMR gene calls.
+For `--source pd`, NCBI Pathogen Detection:
+1. Download one representative genome from each [Pathogen Detection wgMLST/SNP-single-linkage cluster](https://www.ncbi.nlm.nih.gov/pathogens/docs/data_processing/#data-processing-clustering) (wgMLST preferred but k-mer/SNP-single linkage clusters for smaller groups based on what is available) from the specified organism group. The lowest assembly accession in the cluster is used as the representative to aid stability.
+2. Use `skani` to find the cluster representatives closest to the query (batched to keep memory usage low)
+3. Download every genome in the best-matching cluster (or clusters where the top hits tie) along with the [Pathogen Detection SNP Phylogeny](https://www.ncbi.nlm.nih.gov/pathogens/docs/data_processing/#data-processing-phylogenetic-tree-construction), isolate metadata, and [AMR gene calls](https://www.ncbi.nlm.nih.gov/pathogens/docs/data_processing/#data-processing-annotation).
+4. Using `skani` find the closest genomes for each query.
 
-For AllTheBacteria source:
-1. Download the AllTheBactreia sketch index and metadata tables.
-2. Find closest related genomes using `atb sketch query` in `atb-cli`
-3. Download relative genomes
+For `--source atb`, AllTheBacteria:
+1. Download the AllTheBacteria [sketchlib index](https://allthebacteria.org/docs/sketchlib/) and [sample metadata](https://allthebacteria.org/docs/sample_metadata/) using [atb-cli](https://allthebacteria.org/docs/cli/).
+2. Find closest related genomes using `atb sketch query` which calls [sketchlib](https://github.com/bacpop/sketchlib.rust).
+3. Download the closest relative genomes to the query(ies) using `atb query`.
 
-Then both run the following:
-1. Annotate the query genome for AMR genes with a local AMRFinderPlus.
-2. Place the query on the phylogeny (or build a NJ ANI-based tree when using AllTheBacteria source), then summarise the relatives' contextual
-   data and the resistome differences between them and the query.
-3. Generate a phylogeny figure that captures those comparisons. AMR gene gain/loss/inconclusive are annotated next to the tree. AMR genes are grouped so a contig's genes sit together, ordered along the contig in whichever genome carries most of them (the query wins ties), and genes sharing a contig in a genome are joined by a bar.
+For `--source local`, assemblies already on this machine:
+1. Collect the FASTA files given to `--genomes`, searching any directory
+   among them to any depth. A genome is named after its file, and the query
+   is skipped if it is one of them.
+2. Use `skani` to find the closest relative genomes to the query(ies).
 
-Several queries can share one run (`--query a.fna b.fna`, or
+Multiple sources can also be pooled (`--source pd,local`) in which the closest genomes are identified per the above approaches, deduplicated where possible, then closest across sources re-ranked and selected using a single/consistent `skani` run.
+
+All queries and closest genomes are then undergo the following analyses:
+4. (Re-)annotate AMR genes with [`amrfinderplus`](https://github.com/ncbi/amr/) (to retrieve genomic coordinates for comparisons and normalise across different databases/versions in different sources).
+5. Place the query on a phylogeny with closest relatives. If only using Pathogen Detection as source this is the proper Pathogen Detection published SNP trees, otherwise an approximate neighbour-joining tree is built based on ANI distances.  Then compare the resistome, its contig linkage, and completeness of respective genomes to flag gain/loss/inconclusive changes of AMR genes across query and its relatives.  Optionally, run the mobile genetic element context sub-analysis to capture AMR-MGE associations (see below for more details).
+6. Generate a phylogeny report figure summarising those comparisons. AMR gene gain/loss/inconclusive are annotated next to the tree. AMR genes are grouped so a contig's genes sit together, ordered along the contig in whichever genome carries most of them, and genes sharing a contig in a genome are joined by a bar.
+
+Several queries can be analysed in a single invocation (`--query a.fna b.fna`, or
 `--query-list`). Step 1 is done once for the whole batch; the rest
-runs per genome, each into its own results directory.
+runs per genome, each into its own results directory. Queries whose
+closest relatives overlap are then drawn together on one figure in
+`shared/`.
 
 Given clinical/public health targeted use, by default AMR genes present in ~90% of the organism group are not shown (PD source only) and losses based on low quality genomes are reported as inconclusive.
 If you want to return all information the `--show-all` option will provide this in detail.
@@ -53,29 +56,33 @@ If you want to return all information the `--show-all` option will provide this 
 
 ```bash
 pixi install -e dev     # python, requests, biopython, matplotlib,
-                        # skani, AMRFinderPlus and the NCBI datasets CLI
+                        # pyrodigal, pyhmmer, skani, AMRFinderPlus
+                        # and the NCBI datasets CLI
 pixi run setup-db       # download the AMRFinderPlus reference database (once)
 ```
 
 Then to run:
 ```bash
-pixi run inspector-clusteau --query my_assembly.fna --group Klebsiella \
-    --organism Klebsiella_pneumoniae --outdir results
+pixi run inspector-clusteau --query my_assembly.fna --pd-group Klebsiella \
+    --afp-organism Klebsiella_pneumoniae --outdir results
 ```
 
 ### Without pixi
 
 Plain pip works too, but then `skani`, `amrfinder` and `datasets` (the NCBI
-datasets CLI) must already be on `PATH`:
+datasets CLI) must already be on `PATH`. Gene calling and the profile
+search need nothing on `PATH`: pyrodigal and pyhmmer ship Prodigal and
+HMMER as wheels and are ordinary pip dependencies.
 
 ```bash
 pip install -e ".[dev]"
 ```
 
+In future I'll probably add this whole tool to bioconda for ease of deployment!
+
 ## Usage
 
-Either way you get two equivalent console scripts, `inspector-clusteau` and the
-shorter `clusteau`.
+After installation you will should be able to run the console scripts: `inspector-clusteau` (also aliased as `clusteau`).
 
 ```bash
 # what organism groups exist
@@ -84,43 +91,59 @@ inspector-clusteau --list-groups
 # typical run (screens every SNP cluster in the group)
 inspector-clusteau \
     --query my_assembly.fna \
-    --group Klebsiella \
-    --organism Klebsiella_pneumoniae
+    --pd-group Klebsiella \
+    --afp-organism Klebsiella_pneumoniae
 
 # a batch: the group is downloaded and screened once for all of them
 inspector-clusteau \
     --query-list isolates.txt \
-    --group Klebsiella \
-    --organism Klebsiella_pneumoniae \
+    --pd-group Klebsiella \
+    --afp-organism Klebsiella_pneumoniae \
     --outdir batch_results
 
 # subsampled, for a quick look at a large group
 inspector-clusteau \
-    --query my_assembly.fna --group Klebsiella \
-    --organism Klebsiella_pneumoniae \
-    --max-candidates 400 --rep-strategy random --outdir results
+    --query my_assembly.fna --pd-group Klebsiella \
+    --afp-organism Klebsiella_pneumoniae \
+    --pd-max-candidates 400 --pd-rep-strategy random --outdir results
+
+# AllTheBacteria instead: every species at once, no --pd-group to choose
+inspector-clusteau \
+    --query my_assembly.fna --source atb \
+    --afp-organism Klebsiella_pneumoniae --outdir results
+
+# against assemblies of your own, with no database at all
+inspector-clusteau \
+    --query my_assembly.fna --source local --genomes ~/isolates \
+    --afp-organism Klebsiella_pneumoniae --outdir results
+
+# both: the closest ten of your isolates and PD's, ranked together
+inspector-clusteau \
+    --query my_assembly.fna --source pd,local \
+    --pd-group Klebsiella --genomes ~/isolates \
+    --afp-organism Klebsiella_pneumoniae --outdir results
 ```
 
-***Note**: `--group` is the directory name under `pathogen/Results` — these are NCBI PD group
+***Note**: `--pd-group` is the directory name under `pathogen/Results` — these are NCBI PD group
 names, not species: `Klebsiella` (not `Klebsiella_pneumoniae`),
-`Escherichia_coli_Shigella`, `Salmonella`, `Campylobacter`. `--organism` is
+`Escherichia_coli_Shigella`, `Salmonella`, `Campylobacter`. `--afp-organism` is
 separate: it goes to AMRFinderPlus for point-mutation calling and uses
 AMRFinder's own naming (`Klebsiella_pneumoniae`, `Campylobacter`).*
 
 
 ### Parameters
 
-Every option, grouped as `--help` groups them. `--group` and one of
-`--query` / `--query-list` are
-required unless you are using `--list-groups`.
+Every option, grouped as `--help` groups them. One of `--query` /
+`--query-list` is required unless you are using `--list-groups`, as is
+whatever the chosen source needs (e.g., `--pd-group` for `pd`, `--genomes` for `local`).
 
 | Option | Effect |
 |---|---|
 | `--query FASTA [FASTA ...]` | query genome(s), nucleotide FASTA |
 | `--query-list FILE` | file of query FASTA paths, one per line; `#` comments and blank lines ignored |
-| `--group NAME` | PD organism group: the directory name under `pathogen/Results` |
 | `--outdir DIR` | where results are written (default: a timestamped directory named after the query, e.g. `20260131-140522_my_assembly`); with several queries it becomes a parent holding one subdirectory per query |
 | `--cache DIR` | persistent cache for PD tables and assemblies (default `~/.cache/inspector_clusteau`) |
+| `--seed N` | seed for every random choice in the run, so one seed repeats a run exactly (default 0). |
 | `-v`, `--verbose` | debug logging |
 | `-q`, `--quiet` | warnings and errors only |
 | `--version` | print the version and exit |
@@ -129,67 +152,78 @@ required unless you are using `--list-groups`.
 
 | Option | Effect |
 |---|---|
-| `--max-candidates N` | subsample to N SNP clusters in stage 1 (default: every cluster in the group) |
-| `--rep-strategy largest\|random` | which clusters to keep when subsampling: `largest` maximises the share of isolates represented but favours well-sampled lineages, `random` samples evenly (default `largest`). No effect when screening every cluster |
-| `--seed N` | seed for `--rep-strategy random` (default 0) |
-| `--expand-clusters N` | best-matching clusters expanded to full membership in stage 2 (default 3) |
-| `--max-expand N` | cap on assemblies fetched during stage 2 (default 600) |
-| `--top N` | relatives carried into the comparison (default 10) |
+| `--top N` | relatives carried into the comparison (default 10). With several sources this is the total, taken from whichever of them offer the closest genomes in combined `skani` analysis |
 | `--min-ani F` | discard hits below this ANI (default 0, i.e. keep every hit) |
 | `--min-af F` | skani `--min-af`: minimum aligned fraction, percent (default 15) |
 | `--skani-preset fast\|medium\|slow` | skani sensitivity; use `medium` or `slow` for fragmented assemblies (default: skani's own setting) |
-| `--exclude ACC[,ACC]` | comma-separated assembly accessions to drop, e.g. the query's own |
+| `--exclude ACC[,ACC]` | comma-separated accessions, or local genome names, to drop: e.g. the query's own, when it is already in the database being searched |
 
-**Mobile elements**
+**Pathogen Detection**
+
+Read only when `pd` is among the `--source` values, and ignored otherwise.
+NCBI Pathogen Detection is the only source with clusters and a view of a whole organism group (and is really the principal intended use-case for `clusteau`).
 
 | Option | Effect |
 |---|---|
-| `--mge` | annotate mobile-element context with the proMGE recombinase HMMs and flag query AMR genes whose context differs from the relatives'. Off by default: it adds a Prodigal, HMMER and AMRFinderPlus run per relative |
-| `--mge-window BP` | how far from an AMR gene a recombinase still counts as its context (default 25000; see `validation/` for the sensitivity/specificity sweep) |
-| `--mge-relatives N` | how many of the top relatives to annotate (default 10) |
+| `--pd-group NAME` | PD organism group: the directory name under `pathogen/Results`. Required by `--source pd` |
+| `--pd-max-candidates N` | subsample to N clusters in stage 1 for taxa with massive numbers of genomes/clusters (default: every cluster in the group) |
+| `--pd-rep-strategy largest\|random` | which clusters to keep when subsampling: `largest` maximises the share of isolates represented but favours well-sampled lineages, `random` samples evenly and draws on `--seed` (default `largest`). This has no effect when screening every cluster (default `--pd-max-candidates` behaviour) |
+| `--pd-expand-clusters N` | best-matching clusters expanded to full membership in stage 2 (default 3) |
+| `--pd-max-expand N` | cap on assemblies fetched during stage 2 (default 600) |
+| `--pd-core-threshold F` | elements carried by at least this fraction of the organism group's isolates are intrinsic, and are hidden unless `--show-all` (default 0.90) |
+
+**AMRFinderPlus**
+
+The query and every relative are (re-)annotated with the same settings whatever source of the relative to get coordinates (without messing around in [MicroBIGG-E](https://www.ncbi.nlm.nih.gov/pathogens/microbigge/?utm_source=blog&utm_medium=referrer&utm_campaign=pathogens&utm_term=microbigge&utm_content=20210125link2) or the very large [AllTheBacteria parquet files](https://allthebacteria.org/docs/amr/)) and consistent tool/database versioning.
+
+| Option | Effect |
+|---|---|
+| `--afp-organism NAME` | passed to AMRFinderPlus as its `--organism`, which enables point-mutation calling. A species in AMRFinder's naming (`Klebsiella_pneumoniae`) (distinct from the PD taxagroup specified in `--pd-group`) |
+| `--afp-db DIR` | AMRFinderPlus database directory (default: `$AMRFINDER_DB`, else the installed default) |
+| `--afp-arg ARG` | extra argument passed through to AMRFinderPlus, can be repeated for multiple additions. |
 
 **Confidence**
+
+As it is hard to differentiate between true loss and genome fragmentation, some QC thresholds are included to determine whether to report inconclusive rather than actual losses.
 
 | Option | Effect |
 |---|---|
 | `--show-all` | keep everything: elements carried by nearly every isolate of the organism group, and findings that rest on an absence in a fragmented assembly. By default the first are hidden and the second marked inconclusive |
-| `--core-threshold F` | elements carried by at least this fraction of the organism group's isolates are intrinsic, and are hidden unless `--show-all` (default 0.90) |
 | `--min-n50 BP` | assemblies below this contig N50 cannot support an argument from absence (default 60000, where measured agreement starts to fall; see `validation/`) |
 | `--max-contigs N` | nor can assemblies above this many contigs (default 150, chosen the same way) |
 
-**External tools**
+**Resources**
 
 | Option | Effect |
 |---|---|
-| `--organism NAME` | AMRFinderPlus `--organism`, which enables point-mutation calling. AMRFinder's naming, not PD's |
-| `--amrfinder-db DIR` | AMRFinderPlus database directory (default: `$AMRFINDER_DB`) |
-| `--amrfinder-arg ARG` | extra argument passed through to AMRFinderPlus; repeat for more than one |
-| `--threads N` | threads for skani and AMRFinderPlus (default 8) |
-| `--skani-memory GB` | approximate memory ceiling for one skani call; references are batched to stay under it (default 4) |
-| `--download-threads N` | `datasets rehydrate --max-workers`, 1-30 (default 8) |
+| `--threads N` | For skani, AMRFinderPlus, the MGE searches, and parallel assembly downloads. |
+| `--skani-memory GB` | approximate memory ceiling for one skani call; references are automatically batched to try and stay under it (default 4) |
 
-**Modes**
+**Mobile elements**
+
+The optional mobile genetic elements (MGE) annotation workflow. This is "quick and dirty" `pyhmmer` search of a set of proMGE HMMs (+ some friends) with custom rules per-MGE type for how close a gene should be to be called as potential MGE-associated (e.g., 8kb for IS/Tn; 60kb for ICE; 25kb otherwise derived from some validation against MGE-annotation tools). Any important MGEs should be confirmed with their most used dedicated tools.
 
 | Option | Effect |
 |---|---|
-| `--list-groups` | print the PD organism groups and exit |
-| `--element-types LIST` | element types compared: a comma-separated subset of `AMR,BIOCIDE,STRESS,VIRULENCE,METAL,HEAT,ACID` (default `AMR,BIOCIDE`). `AMR`, `STRESS` and `VIRULENCE` are AMRFinderPlus types; the rest are `STRESS` subtypes, selectable alone so biocide resistance can be compared without metal, heat and acid tolerance. PD reports all stress genes in one column, so a subtype is resolved against AMRFinderPlus's own gene catalogue (`fam.tsv`) |
+| `--mge` | annotate mobile-element context with recombinase, transposase and element-marker HMMs and flag query AMR genes whose context differs from the relatives. Off by default: it annotates every relative kept by `--top`, which adds a gene call and HMM profile search apiece |
 
 ### Outputs
 
-Results go to `--outdir`, or to a timestamped directory named after the query
-(`20260131-140522_my_assembly`) so repeated runs on one genome sit side by
-side rather than overwriting. Five headline files sit at the top level; the
-rest are grouped in `amr/` and `phylogeny/`.
+Results go to `--outdir`, or to a timestamped directory named after the
+query (`20260131-140522_my_assembly`) so repeat runs on one genome sit side
+by side instead of overwriting. The headline files are at the top level,
+the rest under `amr/`, `mge/`, `contigs/`, `shared/` and `phylogeny/`.
 
 ```
 report.txt              concise plain-text summary (also printed to stdout)
-summary.tsv             ranked relatives: ANI, ANI distance, AF, isolate
-                        metadata and per-relative AMR counts
+summary.tsv             ranked relatives: which source each came from,
+                        ANI, ANI distance, AF, isolate metadata and
+                        per-relative AMR counts
 amr_comparison.tsv      per-element verdict (shared_all, shared_some,
                         query_unique, relative_only) with class annotation
 ast_comparison.tsv      measured phenotype per antibiotic, relatives against
-                        their clusters; only when PD has AST for them
+                        their clusters; --source pd only, and only when PD
+                        has AST for them
 mge_comparison.tsv      --mge only: per query AMR gene, its mobile-element
                         context against the relatives', and whether it
                         differs
@@ -199,26 +233,38 @@ phylogeny.png           SNP tree of the relatives with the query grafted in,
                         isolation_source / host_disease PD has filled in
                         for most of them. White background, seaborn's
                         colourblind palette, no DejaVu
-phylogeny_changes.png   the same figure holding only the elements that
-                        differ from the query: gains, losses, partially
-                        shared genes and MGE-context changes. Elements the
-                        query and every relative carry are dropped, since
-                        they are background rather than a finding. Written
-                        only when some, but not all, elements differ
+phylogeny_changes.png   the same figure with only the elements that differ
+                        from the query: gains, losses, partially shared
+                        genes and MGE-context changes. Elements every
+                        genome carries are background, and are dropped.
+                        Written only when some, but not all, differ
 amr/
   amr_matrix.tsv        element x genome presence/absence (0/1)
   query_amrfinder.tsv   raw AMRFinderPlus output for the query
   core_elements.tsv     elements hidden as intrinsic, with their
                         group-wide prevalence
-mge/                    --mge only
+mge/                    --mge only. The genome column holds the same name
+                        as every other table, so they join: PD's target
+                        accession (PDT...), ATB's BioSample, or a local
+                        genome's file name
   amr_mge_context.tsv   per genome, each AMR gene's replicon, nearest
                         recombinase and distance to it
-  recombinases.tsv      every proMGE recombinase hit, with its score
+  recombinases.tsv      every recombinase/transposase hit, with its score,
+                        element type and how that type was decided
   replicons.tsv         contigs called plasmid, plasmid-like or chromosome
-contigs/                --mge only; written only when there is something
+contigs/                --mge only, and only when there is something
   gained_amr.fna        query contigs carrying an AMR gene no relative has
   new_recombinase.fna   query contigs carrying a recombinase subfamily no
                         relative has
+shared/                 a batch only, and only the queries whose closest
+                        relatives overlap
+  group1.png            every query of the group and all their
+                        relatives on one tree, with one element panel
+  group1_changes.png    the same, holding only what is not carried by
+                        every genome in the group
+  group1.nwk            that tree in Newick
+  groups.tsv            which queries ended up in which group, and over
+                        which shared relatives
 phylogeny/
   phylogeny.svg         the figure as vector, for editing
   phylogeny_changes.svg the differences-only figure as vector
@@ -230,6 +276,7 @@ phylogeny/
 
 ```
 query     camp_query.fna
+source    NCBI Pathogen Detection
 group     Campylobacter (PD run PDG000000003.2981)
 elements  AMR
 screened  60/10777 clusters (0.6%), 34160/141078 isolates (24.2%)
@@ -252,10 +299,7 @@ ast  relatives 5/10 tested; matched clusters 68/3584; group 4428
 
 ## Data sources
 
-Everything the analysis needs is published as flat files on the PD FTP site.
-The key file is the pipeline run's `amr.metadata.tsv`, which holds the isolate
-metadata, the AMR/stress/virulence genotype summaries and the AST phenotypes in
-a single table.
+A variety of different data sources are used depending on `--source` and whether `--mge` is run. Please cite the appropriate underlying tools/databases.
 
 | Source | Used for | Size |
 |---|---|---|
@@ -264,43 +308,56 @@ a single table.
 | NCBI datasets CLI | the candidate assembly FASTAs | ~2 MB each |
 | `SNP_trees/PDS*.tar.gz` | newick tree + VCF for the best-matching cluster | kB to 100s of MB |
 | [proMGE](https://promge.embl.de) `hmms.tgz` | recombinase profile HMMs, for `--mge` | 226 kB |
+| [Pfam](https://www.ebi.ac.uk/interpro/) via the InterPro API | 25 transposase, integrase and element-marker profiles, fetched one at a time, for `--mge` | ~400 kB |
+| [IntegronFinder](https://github.com/gem-pasteur/Integron_Finder) `integron_integrase.hmm` | the integron-integrase profile, for `--mge` | 28 kB |
+| [AllTheBacteria](https://github.com/AllTheBacteria) sketch index, through the `atb` CLI | the nearest-neighbour search behind `--source atb` | ~10 GB |
+| AllTheBacteria metadata and assembly files | the relatives it returns, and what is known about them | ~2 MB each |
 
 Everything is cached under `--cache`, so the large download happens once per organism group and later runs reuse it.
-
-AMRFinderPlus, Prodigal and HMMER output is cached there too, under
-`annotations/`, so a genome is annotated once and later runs read the result
-back. This is based on a combined hash so changes to a genome, upgrading a database or changing `--organism` re-runs what
-is affected and nothing else. If you need to force a clean re-run then delete `annotations/` entirely.
 
 ### Mobile-element context (`--mge`)
 
 To quickly try to flag any changes in AMR gene's associations with MGE (for follow-up detailed analysis). 
 We implement an optional and relatively crude MGE analysis.
-This annotates query and relative genomes using the proMGE recombinase HMM hits and flags any AMR gene within
-25kbp (default) of that recombinase. This analysis does also require running AMRFinderPlus on relatives as the exact coordinates are required (although these are cached between runs and in theory could just be recovered from NCBI PD's BigQuery or the ATB parquet files). 
+This annotates query and relative genomes with recombinase and transposase HMM hits and flags any AMR gene within MGE-type specific distances.  
 
-The report lists each recombinase subfamily found and the MGE types proMGE associates with it. Some subfamilies serve more than one: proMGE separates phage from phage-like, and conjugative elements from mobility islands, by the genes flanking the recombinase (phage structural genes, conjugation machinery), which we don't look for. So both possibilities are reported (`Phage or Phage_like`, `Conjugative_element or Mobility_island`) rather than asserting one. Recombinases proMGE classes as `Cellular` (Xer-like, a host function rather than an element) are dropped.
+In future, I may optimise this approach a bit more and spin it off to a separate tool.
+
+### HMM Profiles
+
+proMGE distributes six profiles: two HUH relaxase families, three serine
+recombinase families and Cas1. As there are no DDE transposase, integrases, or tyrosine recombinases (so will miss most IS and integrons), we also grab HMMs for these famiilies from Pfam and IntegronFinder (all GPL or CC0 so can be included directly).
+
+| source | profiles | genes |
+|---|---|---|
+| [proMGE](https://promge.embl.de) | 6 | HUH relaxases, serine recombinases, Cas1 | 
+| [Pfam](https://www.ebi.ac.uk/interpro/) via InterPro | 16 | `Phage_integrase` (tyrosine recombinases) and 13 DDE/DEDD transposase families, plus `Y1_Tnp`/`Y2_Tnp` | 
+| [IntegronFinder](https://github.com/gem-pasteur/Integron_Finder) | 1 | `intI_Cterm`, integron integrases specifically |
+| Pfam, as context markers | 9 | phage structural genes (terminase, portal, capsid, tail) and conjugation machinery (VirB4, VirD4/T4CP, TraG) |
+
+### Calling rules 
+
+Based on the annotation different calls are made. Basically:
+- DDE transposase then "IS/transposon"
+- `intI_Cterm` then "Integron"
+- A phage gene then then "Phage"
+- Conjugation machiner then "Conjugative Element"
+- Otherwise recombinase hits are assigned as "Unresolved"
+
+If two HMMs hit one protein, the more specific wins rather than the better-scoring one wins (this is because `Phage_integrase` is the catalytic domain of tyrosine recombinases so will consistently outscore `intI_Cterm` on an integron integrase).
+
+- What counts as context depends on the element type. An IS is 0.7-2.5 kb
+  and an ICE 20-100+ kb, so no single distance suits both. Measured per
+  type over 909 AMR genes, IS/Tn is best served by 8 kb, while `intI` and
+  `ser_ce` tolerate 60 kb at almost no cost in specificity (0.955 and
+  0.903): an integron integrase anywhere on a replicon is strong evidence
+  by itself. `ser_lsr` has no sensitivity for plasmid carriage at any
+  width, prophage-borne AMR being chromosomal.
 
 ## Caveats
 
-- ANI saturates within an outbreak cluster. As skani reports ANI to 2
-  d.p., a genome already deposited in PD is *indistinguishable from its
-  near-identical relatives*. You can use `--exclude` to drop the query itself if its already in NCBI Pathogen Detection (although then you could also just look at the built-in summaries!).
-- Comparisons are against the **representative candidate set actually screened** so is not exhaustively checking all genomes in NCBI Pathogen Detection.
+- ANI saturates within an outbreak cluster. As skani reports ANI to 2 d.p., a genome already deposited in PD is *indistinguishable from its near-identical relatives*. You can use `--exclude` to drop the query itself if its already in NCBI Pathogen Detection (although then you could also just look at the built-in summaries!).
+- Comparisons are against the **representative candidate set actually screened** so is not exhaustively checking all genomes in NCBI Pathogen Detection (if a cluster representative is not a good representative this may cause issues).
 - The query is not phylogenetically placed on the SNP tree. It is grafted onto the tree beside its closest relative by ANI. Treat its position as approximate and do a dedicated phylogenomic analysis to confirm.
-- PD's AMR genotypes came from the AMRFinderPlus version and database recorded in `amrfinder_version` / `refgene_db_version`. If those differ from your
-  local database there may be small differences (although if `--mge` is run then the same versions will be used for everything).
 - Contextual data (and especially AST) are highly incomplete and varied in quality.
-- The proMGE profiles shipped with the tool are HUH relaxases, serine
-  recombinases and Cas1 — six models in all. Measured against ISEScan on
-  45 closed genomes, they fall inside **6.3% of the IS elements present**:
-  the DDE transposases that carry most acquired AMR (IS26, IS1, IS3,
-  ISAba1, ISEcp1, IS1999) and the tyrosine recombinases of integrons and
-  most phages have no model here. When a HUH profile does fire it is
-  almost always right, but a gene with no hit nearby may well be mobile.
-  See [`validation/RESULTS.md`](validation/RESULTS.md).
-- `plasmid-like` is reliable on closed genomes (precision 1.000) and
-  unreliable on drafts (33–48% correct), because the rule is "carries a
-  mobility gene and is under 1 Mb" and every contig of a draft is under
-  1 Mb. If you need the replicon call to be right, use `mob_recon`.
-- MGE detection relying on proMGE recombinases will not find lytic or non-integrating phages, non-mobilizable rep-only plasmids, non-autonomous elements mobilized in trans (e.g., MITEs, MICs, IS deletion derivatives), retroelements such as group II introns, retrons and DGRs, homing-endonuclease elements (HNH, LAGLIDADG), decayed or domesticated islands whose recombinase has been lost or pseudogenized, divergent recombinases (e.g., serine resolvases and DUF/transposon-associated proteins), and/or orphan integron cassettes carrying only an attC site with no nearby intI.
+- MGE detection relying on recombinase and transposase profiles will not find lytic or non-integrating phages, non-mobilizable rep-only plasmids, non-autonomous elements mobilized in trans (e.g., MITEs, MICs, IS deletion derivatives), retroelements such as group II introns, retrons and DGRs, homing-endonuclease elements (HNH, LAGLIDADG), decayed or domesticated islands whose recombinase has been lost or pseudogenized, divergent recombinases (e.g., serine resolvases and DUF/transposon-associated proteins), and/or orphan integron cassettes carrying only an attC site with no nearby intI.

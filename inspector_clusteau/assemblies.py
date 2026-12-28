@@ -1,10 +1,9 @@
-"""Fetching genome assemblies with the NCBI datasets CLI.
+"""Fetching assemblies with the NCBI datasets CLI.
 
-NCBI asks large downloads to go through a *dehydrated* data package: one
-request returns a small manifest of per-genome URLs, which `datasets
-rehydrate` then fetches in parallel. That is one API call per batch instead
-of one directory listing per accession, and it is the route NCBI recommends
-for bulk retrieval.
+Bulk downloads go through a dehydrated data package: one request returns a
+manifest of per-genome URLs and `datasets rehydrate` fetches them in
+parallel. One API call per batch rather than one per accession, which is
+the route NCBI asks for.
 """
 
 from __future__ import annotations
@@ -32,8 +31,8 @@ _NO_RECORDS = "no genome assemblies that match"
 class AssemblyCache:
     """Downloads assemblies once and keeps the FASTA on disk.
 
-    The cache is the point: downloading is far more expensive than sketching,
-    so repeated runs against the same organism group get much cheaper.
+    Downloading dwarfs the sketching, so repeat runs against one organism
+    group are much cheaper.
     """
 
     def __init__(self, cache: Path, threads: int = 6) -> None:

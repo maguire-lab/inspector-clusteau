@@ -1,7 +1,6 @@
 """Candidate selection, ranking and comparison.
 
-Pure functions over the data model: no network, no subprocesses, so this is
-the part that unit tests exercise directly.
+Pure functions over the data model: no network, no subprocesses.
 """
 
 from __future__ import annotations
@@ -11,6 +10,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
+from inspector_clusteau import rng
 from inspector_clusteau.constants import INTERMEDIATE, RESISTANT, SUSCEPTIBLE
 from inspector_clusteau.models import (
     AniHit,
@@ -40,20 +40,20 @@ def group_by_cluster(isolates: Iterable[Isolate]) -> dict[str, list[Isolate]]:
 def pick_representatives(by_cluster: Mapping[str, list[Isolate]], *,
                          limit: int | None = None,
                          strategy: str = "largest",
-                         seed: int = 0) -> tuple[list[Isolate], Coverage]:
+                         draw: random.Random | None = None,
+                         ) -> tuple[list[Isolate], Coverage]:
     """One isolate per SNP cluster; every cluster unless `limit` subsamples.
 
-    `limit` of None (the default) screens every cluster in the group, so the
-    search is exhaustive at cluster level. When subsampling, "largest" takes
-    the biggest clusters first, maximising the share of isolates represented
-    but biasing towards well-sampled lineages; "random" samples clusters
-    evenly, which keeps rare lineages in proportion.
+    With no `limit` the whole group is screened. Subsampling by "largest"
+    takes the biggest clusters first, covering the most isolates but
+    favouring well-sampled lineages. "random" keeps rare lineages in
+    proportion, drawing on the run's seed or on `draw` if one is passed.
     """
     clusters = list(by_cluster.items())
     if strategy == "largest":
         clusters.sort(key=lambda kv: (-len(kv[1]), kv[0]))
     else:
-        random.Random(seed).shuffle(clusters)
+        (draw or rng.stream("pd-representatives")).shuffle(clusters)
 
     chosen = clusters if limit is None else clusters[:limit]
     representatives = [min(members, key=lambda i: i.asm_acc)
@@ -104,8 +104,8 @@ def rank(hit_sets: Sequence[Sequence[AniHit]],
                 stage="expand" if hit.asm_acc in from_stage2 else "screen",
                 ref_name=hit.ref_name,
             )
-    # Accession last, so an exact tie always resolves the same way,
-    # independently of the order skani happened to report hits in.
+    # Accession last: an exact tie then resolves the same way whatever
+    # order skani reported the hits in.
     return sorted(best.values(),
                   key=lambda r: (-r.ani, -r.af_query, r.asm_acc))
 
@@ -166,10 +166,10 @@ def verdicts(query_symbols: set[str],
              query_caveat: str = "") -> list[ElementVerdict]:
     """A verdict per element across the query and the relatives, sorted.
 
-    `fragmented` maps a relative to why its assembly is too fragmented to
-    argue from absence; `query_caveat` says the same of the query. A gene
-    called unique to the query, or absent from it, is then recorded with
-    that caveat, because the gene may simply be missing from an assembly.
+    `fragmented` maps a relative to why its assembly is too poor to argue
+    from absence, `query_caveat` says the same of the query. A gene called
+    unique to the query, or absent from it, carries that caveat: it may just
+    be missing from an assembly.
     """
     fragmented = fragmented or {}
     symbols = set(query_symbols)
@@ -178,18 +178,17 @@ def verdicts(query_symbols: set[str],
 
     def caveat_for(symbol: str) -> str:
         if symbol in query_symbols:
-            # A gain is only doubtful if a relative could have lost it to
-            # assembly: list the fragmented relatives that lack it.
+            # A gain is doubtful only if a relative could have lost it to
+            # assembly, so list the fragmented relatives that lack it.
             lacking = [fragmented.get(g, "") for g, e in
                        relative_elements.items() if symbol not in e]
             reasons = sorted({r for r in lacking if r})
             return (f"{len(reasons)} fragmented relative(s) lack it, "
                     f"e.g. {reasons[0]}") if reasons else ""
-        # The gene is in a relative and not in the query, so the doubtful
-        # half of that is the query's own absence: only the query's
-        # assembly can undermine it. A fragmented relative cannot --
-        # seeing the gene there is positive evidence, and fragmentation
-        # hides genes rather than inventing them.
+        # The gene is in a relative and not in the query, so only the
+        # query's own assembly can undermine the call. Seeing the gene in
+        # a fragmented relative is still positive evidence: fragmentation
+        # hides genes, it does not invent them.
         return query_caveat
 
     result = [

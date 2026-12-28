@@ -1,15 +1,12 @@
-"""AllTheBacteria as the source of relatives, in place of Pathogen Detection.
+"""AllTheBacteria as the source of relatives.
 
-PD gives SNP clusters, a per-cluster tree and AST phenotypes for one
-organism group. AllTheBacteria gives none of those, but it gives far more
-genomes -- 2.76M assemblies across all bacteria -- and a sketch index that
-answers "what is closest to this?" in one step, without PD's two-stage ANI
-screen.
+2.76M assemblies behind a sketch index, so one search does what PD needs
+two skani stages for. No SNP clusters, no published tree, no AST.
 
-Everything here shells out to `atb`, the AllTheBacteria CLI
+Everything shells out to `atb`, the AllTheBacteria CLI
 (https://github.com/AllTheBacteria/atb-cli, MIT). It is a single Go binary
-and is not on conda, so it is not a pixi dependency; `require()` explains
-how to install it when it is missing.
+and is not on conda, so it is not a pixi dependency; `require()` says how
+to install it.
 """
 
 from __future__ import annotations
@@ -48,6 +45,10 @@ CORE_TABLES = ("assembly.parquet", "assembly_stats.parquet",
 ENA_TABLES = ("ena_20250506.parquet", "ena_20240801.parquet",
               "ena_20240625.parquet", "ena_661k.parquet")
 
+#: Most assemblies fetched at once, however large the CPU budget is. The
+#: limit is the link and the remote bucket, not this machine.
+MAX_PARALLEL_DOWNLOADS = 24
+
 #: Roughly what a first run downloads, for the warning before it starts.
 SKETCH_GB = 4.2
 TABLES_MB = 550
@@ -76,9 +77,10 @@ class Hit:
     sample: str
     ani: float
     species: str = ""
+    #: Contig N50, for the quality check when the metadata table has
+    #: nothing better. The sketch index reports more than this, but
+    #: nothing else it reports is read, so nothing else is kept.
     n50: int = 0
-    completeness: float = 0.0
-    mlst_st: str = ""
 
 
 @dataclass
@@ -96,9 +98,8 @@ class Relatives:
 def data_dir(cache: Path) -> Path:
     """Where atb's tables and sketch index live, under our own cache.
 
-    Keeping them here rather than in atb's default ~/.local/share means
-    --cache governs every byte this tool downloads, and deleting the cache
-    really does reset it.
+    Keeping them here rather than in atb's ~/.local/share means --cache
+    governs every byte downloaded, and deleting the cache resets it.
     """
     return cache / "atb" / "data"
 
@@ -153,10 +154,9 @@ def _have_sketch(cache: Path) -> bool:
 def ensure_ready(cache: Path, *, timeout: int = 10800) -> None:
     """Download whatever AllTheBacteria needs, once, into the cache.
 
-    A first run fetches about 550 MB of metadata tables and a 4.2 GB
-    sketch index; later runs find them and do nothing. Each piece is
-    checked separately, so an interrupted first run resumes rather than
-    starting over.
+    About 550 MB of metadata tables and a 4.2 GB sketch index on a first
+    run; later runs find them and do nothing. Each piece is checked on its
+    own, so an interrupted first run picks up where it stopped.
     """
     require()
     where = data_dir(cache)
@@ -232,10 +232,9 @@ def _number(value: str, default: float = 0.0) -> float:
 def _percent(value: str) -> float:
     """ANI as a percentage, whichever way atb expressed it.
 
-    `atb sketch query` reports identity as a fraction (1.0000 for a
-    perfect match), while the rest of this tool, and PD, speak in percent.
-    No real match sits at 1% identity, so a value at or below 1 is a
-    fraction.
+    `atb sketch query` reports identity as a fraction (1.0000 for a perfect
+    match); the rest of this tool, and PD, use percent. No real match sits
+    at 1% identity, so a value at or below 1 is a fraction.
     """
     ani = _number(value)
     return ani * 100.0 if 0.0 < ani <= 1.0 else ani
@@ -260,9 +259,8 @@ def sketch_query(query: Path, cache: Path, *, knn: int = 10,
                  threads: int = 0) -> list[Hit]:
     """The `knn` AllTheBacteria genomes closest to the query, by sketch ANI.
 
-    This replaces PD's two-stage skani screen outright: the sketch index
-    covers every assembly, so there is no representative set to pick and no
-    cluster to expand into.
+    One step, where PD needs two: the index covers every assembly, so there
+    is no representative set to pick and no cluster to expand into.
     """
     args = ["sketch", "query", str(query.resolve()),
             "--knn", str(knn), "--format", "tsv"]
@@ -281,10 +279,7 @@ def sketch_query(query: Path, cache: Path, *, knn: int = 10,
             sample=sample,
             ani=_percent(row.get("ani", "")),
             species=row.get("species", "") or row.get("sylph_species", ""),
-            n50=int(_number(row.get("N50", "") or row.get("n50", ""))),
-            completeness=_number(row.get("completeness", "")
-                                 or row.get("Completeness_General", "")),
-            mlst_st=row.get("mlst_st", "")))
+            n50=int(_number(row.get("N50", "") or row.get("n50", "")))))
     # The index returns nearest-first, but say so rather than assume it.
     hits.sort(key=lambda h: -h.ani)
     log.info("atb: %d relatives, best ANI %.2f%%", len(hits),
@@ -325,10 +320,9 @@ def _retry_without(args: Sequence[str], columns: Sequence[str],
                    cache: Path) -> subprocess.CompletedProcess[str]:
     """Fetch the tables a query needs, or drop the columns that need them.
 
-    Country and collection date come from tables held separately, and
-    OSF serves them unreliably. They label the figure's tips; nothing in
-    the comparison depends on them, so failing to get them must not lose
-    the run.
+    Country and collection date come from separate tables that OSF serves
+    unreliably. They label figure tips and nothing in the comparison uses
+    them, so a failure here must not lose the run.
     """
     log.info("atb: fetching %s for the metadata columns asked for",
              ", ".join(wanted))
@@ -363,7 +357,9 @@ def download(rows: Mapping[str, Mapping[str, str]], dest: Path,
     """Fetch each sample's assembly FASTA, returning what landed.
 
     `atb download` takes a table with an `aws_url` column, which is what
-    `metadata()` already returns, so no accession is resolved twice.
+    `metadata()` already returns, so nothing is resolved twice. `parallel`
+    comes from the CPU budget and is capped at MAX_PARALLEL_DOWNLOADS: past
+    a couple of dozen streams the link is the bottleneck anyway.
     """
     dest.mkdir(parents=True, exist_ok=True)
     wanted = {s: r.get("aws_url", "") for s, r in rows.items()
@@ -381,8 +377,9 @@ def download(rows: Mapping[str, Mapping[str, str]], dest: Path,
             writer.writerows(sorted(todo.items()))
         log.info("atb: downloading %d assemblies (%d already cached)",
                  len(todo), len(have))
+        streams = max(1, min(parallel, MAX_PARALLEL_DOWNLOADS))
         _run(["download", "--from", str(listing),
-              "--output-dir", str(dest), "--parallel", str(parallel)],
+              "--output-dir", str(dest), "--parallel", str(streams)],
              "download", cache=cache)
         listing.unlink(missing_ok=True)
         have = _present(wanted, dest)

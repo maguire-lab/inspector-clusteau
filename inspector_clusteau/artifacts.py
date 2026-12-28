@@ -1,16 +1,10 @@
 """Reuse of annotation output across runs.
 
-AMRFinderPlus, Prodigal and HMMER are the slow part of a run, and they are
-deterministic: the same genome, the same tool version and the same settings
-give the same answer. Their output is therefore kept under the cache
-directory, keyed by all three, and a later run reads it instead of calling
-the tool again.
-
-The key covers the genome's *contents*, not its path, so editing a query in
-place produces a new key and re-annotation, while renaming or moving one
-does not. It also covers the tool's version and the arguments that change
-the result -- the AMRFinderPlus database version and `--organism`, the
-proMGE profile set -- so an upgraded database invalidates what it should.
+Annotation is the slow part of a run and is deterministic, so its output is
+cached under a key covering the genome's contents, the tool versions and
+the settings that change the result: the AMRFinderPlus database and
+--afp-organism, the pyrodigal and pyhmmer versions, the profile set.
+Editing a query in place gives a new key; moving or renaming it does not.
 """
 
 from __future__ import annotations
@@ -19,6 +13,7 @@ import hashlib
 import logging
 import os
 import subprocess
+import threading
 from collections import Counter
 from collections.abc import Callable, Iterable
 from functools import cache
@@ -34,10 +29,24 @@ _KEY_CHARS = 20
 
 _CHUNK = 1 << 20
 
-#: How much work this run reused and how much it had to do, per tool, so a
-#: run can say so once at the end instead of line by line per genome.
+#: Work reused against work done, per tool, so the run can say so once at
+#: the end instead of per genome. Locked because genomes are annotated
+#: concurrently and `+=` on a Counter is a read then a write.
 reused: Counter[str] = Counter()
 computed: Counter[str] = Counter()
+_tally = threading.Lock()
+
+#: One lock per cache key. Two genomes in a run can be the same assembly
+#: (a query that is itself in the database) and so produce the same key at
+#: the same time. Without this both do the work and race to move it into
+#: place.
+_locks: dict[str, threading.Lock] = {}
+_locks_guard = threading.Lock()
+
+
+def _lock_for(fingerprint: str) -> threading.Lock:
+    with _locks_guard:
+        return _locks.setdefault(fingerprint, threading.Lock())
 
 
 def summary() -> str:
@@ -69,8 +78,8 @@ def key(parts: Iterable[str]) -> str:
 def tool_version(command: str, *args: str) -> str:
     """A tool's version string, or "unknown" if it will not say.
 
-    Cached per process: the answer cannot change mid-run, and each call is
-    a subprocess.
+    Cached per process: each call is a subprocess and the answer cannot
+    change mid-run.
     """
     try:
         proc = subprocess.run([command, *args], capture_output=True,
@@ -85,26 +94,38 @@ def cached_run(cache: Path | None, tool: str, fingerprint: str, suffix: str,
                produce: Callable[[Path], None], *, what: str = "") -> Path:
     """Return the stored output for this key, producing it if need be.
 
-    `produce` is handed the path to write; it is called only on a miss.
-    Without a cache directory the work is simply done in place.
+    `produce` is handed the path to write and is called only on a miss.
+    With no cache directory the work is just done in place.
     """
     if cache is None:
         raise ValueError("cached_run needs a cache directory")
     store = cache / STORE / tool
     store.mkdir(parents=True, exist_ok=True)
     final = store / f"{fingerprint}{suffix}"
-    if final.exists() and final.stat().st_size > 0:
-        reused[tool] += 1
-        log.debug("%s: reusing cached output for %s", tool, what or fingerprint)
-        return final
-    computed[tool] += 1
 
-    # Write beside the target, then move into place, so a killed run cannot
-    # leave a half-written file that a later run would trust.
-    partial = store / f".{fingerprint}.{os.getpid()}{suffix}"
-    try:
-        produce(partial)
-        os.replace(partial, final)
-    finally:
-        partial.unlink(missing_ok=True)
+    def ready() -> bool:
+        return final.exists() and final.stat().st_size > 0
+
+    if not ready():
+        # Checked again under the lock: another thread may have produced it
+        # while this one waited.
+        with _lock_for(f"{tool}/{fingerprint}"):
+            if not ready():
+                with _tally:
+                    computed[tool] += 1
+                # Write beside the target, then rename: a killed run must
+                # not leave a half-written file for a later run to trust.
+                # Per thread as well as per process, so two writers of one
+                # key never share a partial.
+                partial = store / (f".{fingerprint}.{os.getpid()}"
+                                   f".{threading.get_ident()}{suffix}")
+                try:
+                    produce(partial)
+                    os.replace(partial, final)
+                finally:
+                    partial.unlink(missing_ok=True)
+                return final
+    with _tally:
+        reused[tool] += 1
+    log.debug("%s: reusing cached output for %s", tool, what or fingerprint)
     return final

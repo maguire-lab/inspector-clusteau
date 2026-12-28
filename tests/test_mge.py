@@ -2,25 +2,86 @@
 
 from __future__ import annotations
 
+import functools
 import gzip
+import hashlib
+import io
+from pathlib import Path
 
+import pyhmmer
 import pytest
 
 from inspector_clusteau import mge
 from inspector_clusteau.models import (
     AmrElement,
     GenomeMge,
+    Marker,
     MgeContext,
     Recombinase,
     Replicon,
 )
 
+#: IntegronFinder's intI_Cterm as published: HMMER3/b [3.0], CRLF endings,
+#: and the file mge.INTI_MD5 pins. Redistributed under GPL-3, as this is.
+LEGACY_INTI = Path(__file__).parent / "data" / "integron_integrase_hmmer3b.hmm"
+
+#: A real assembly, for gene calling. Prodigal needs 20 kb to train.
+GENOME = Path(__file__).parent / "data" / "camp_query.fna"
+
+_ALPHABET = pyhmmer.easel.Alphabet.amino()
+
+
+@functools.lru_cache(maxsize=1)
+def _template() -> pyhmmer.plan7.HMM:
+    """One real profile, built once and copied per fixture.
+
+    The profiles are parsed by HMMER itself now, so a stub of a few
+    plausible lines is no longer enough: a fixture has to be a real model.
+    """
+    sequences = [
+        pyhmmer.easel.TextSequence(name=f"s{i}".encode(), sequence=seq)
+        for i, seq in enumerate((
+            "MKAVLITGASSGIGKATALEFAKRGYNVIATARRLDVLEELSKETGNLHVMQLDVTDQ",
+            "MKAVLITGASSGIGKATALEFAKRGYNVIATARKLDVLEELSKETGNLHVMQLDVTDQ",
+            "MKAVLVTGASSGIGKATALEFAKRGYNVIATARRLDVLEELSKDTGNLHVMQLDVTDE",
+        ))
+    ]
+    msa = pyhmmer.easel.TextMSA(name=b"fixture",
+                                sequences=sequences).digitize(_ALPHABET)
+    builder = pyhmmer.plan7.Builder(_ALPHABET)
+    hmm, _, _ = builder.build_msa(msa, pyhmmer.plan7.Background(_ALPHABET))
+    return hmm
+
+
+def write_profile(path, name, cutoff=None, *, line_ending=b"\n",
+                  final_newline=True):
+    """Write a real HMM named `name`, with `cutoff` as its GA threshold.
+
+    `cutoff` left out writes a profile with no GA line at all, which is
+    what a profile the search cannot threshold looks like.
+    """
+    hmm = _template().copy()
+    hmm.name = name.encode()
+    if cutoff is not None:
+        hmm.cutoffs.gathering = (cutoff, cutoff)
+    blob = io.BytesIO()
+    hmm.write(blob)
+    written = blob.getvalue()
+    if line_ending != b"\n":
+        written = written.replace(b"\n", line_ending)
+    if not final_newline:
+        written = written.rstrip(b"\r\n")
+    path.write_bytes(written)
+    return path
+
 
 def recombinase(contig="c1", start=1000, stop=2000, *, subfamily="ser_ce",
-                mge_class="Conjugative_element", score=200.0):
-    return Recombinase(protein=f"{contig}_1", contig=contig, start=start,
-                       stop=stop, model="c2_n1ser", subfamily=subfamily,
-                       mge_class=mge_class, score=score)
+                mge_class="Conjugative_element", score=200.0, model=None,
+                protein=None):
+    return Recombinase(
+        protein=protein or f"{contig}_{start}", contig=contig, start=start,
+        stop=stop, model=model or "c2_n1ser", subfamily=subfamily,
+        mge_class=mge_class, score=score)
 
 
 def element(symbol="blaKPC-2", contig="c1", start=5000, stop=6000):
@@ -78,20 +139,20 @@ class TestReplicons:
         assert found["c1"].kind == "plasmid-like"
         assert found["c1"].basis == "mobility gene"
 
-    def test_a_transposase_alone_does_not_make_a_plasmid(self, tmp_path):
+    def test_transposase_alone_does_not_make_a_plasmid(self, tmp_path):
         f = tmp_path / "a.fna"
         f.write_text(">c1 contig\n" + "A" * 500 + "\n")
         found = mge.replicons(f, [recombinase(contig="c1", subfamily="ser_tn")])
         assert found["c1"].kind == "unplaced"
 
-    def test_a_chromosome_sized_contig_is_never_plasmid_like(self, tmp_path):
+    def test_chromosome_sized_contig_is_never_plasmid_like(self, tmp_path):
         f = tmp_path / "a.fna"
         f.write_text(">c1 contig\n" + "A" * (mge.MAX_PLASMID_BP + 10) + "\n")
         found = mge.replicons(f, [recombinase(contig="c1", subfamily="huh_y2")])
         assert found["c1"].kind == "chromosome"
         assert found["c1"].basis == "length"
 
-    def test_length_beats_a_defline_that_never_says_chromosome(self, tmp_path):
+    def test_length_beats_a_silent_defline(self, tmp_path):
         # Real chromosomes are worded "complete sequence" as often as
         # "complete genome"; length is what settles it.
         f = tmp_path / "a.fna"
@@ -108,14 +169,17 @@ def genome(recombinases=(), kind="plasmid", name="c1"):
 
 class TestContexts:
     def test_nearest_recombinase_within_the_window_wins(self):
+        # Both are conjugative-element recombinases, so neither is subject
+        # to the flanking rule and the nearer one simply wins.
         g = genome([recombinase(start=100, stop=900),
-                    recombinase(start=6500, stop=7000, subfamily="ser_tn",
-                                mge_class="IS_Tn")])
+                    recombinase(start=6500, stop=7000,
+                                mge_class="Phage")])
         [ctx] = mge.contexts(g, [element(start=5000, stop=6000)])
-        assert ctx.mge_class == "IS_Tn"
+        assert ctx.mge_class == "Phage"
+        assert ctx.distance == 500
         assert ctx.distance == 500
 
-    def test_a_recombinase_beyond_the_window_is_not_context(self):
+    def test_recombinase_beyond_the_window_is_not_context(self):
         g = genome([recombinase(start=90_000, stop=91_000)])
         [ctx] = mge.contexts(g, [element()], window=10_000)
         assert ctx.mge_class == "none"
@@ -126,7 +190,7 @@ class TestContexts:
         [ctx] = mge.contexts(g, [element(start=5000, stop=6000)])
         assert ctx.distance == 0
 
-    def test_a_recombinase_on_another_contig_is_ignored(self):
+    def test_recombinase_on_another_contig_is_ignored(self):
         g = genome([recombinase(contig="other", start=5100, stop=5200)])
         [ctx] = mge.contexts(g, [element(contig="c1")])
         assert ctx.mge_class == "none"
@@ -136,13 +200,13 @@ class TestContexts:
         assert ctx.replicon == "plasmid"
         assert ctx.label == "plasmid/none"
 
-    def test_a_gene_on_an_unknown_contig_is_unplaced(self):
+    def test_gene_on_an_unknown_contig_is_unplaced(self):
         [ctx] = mge.contexts(genome(), [element(contig="missing")])
         assert ctx.replicon == "unplaced"
 
 
 class TestPerSymbol:
-    def test_the_most_mobile_copy_speaks_for_the_genome(self):
+    def test_most_mobile_copy_wins(self):
         chromosomal = MgeContext("G", "tet(A)", "c1", "chromosome", "none", "", -1)
         plasmid = MgeContext("G", "tet(A)", "p1", "plasmid", "IS_Tn", "ser_tn", 40)
         assert mge.per_symbol([chromosomal, plasmid])["tet(A)"] is plasmid
@@ -183,7 +247,7 @@ class TestCompare:
         assert d.verdict == "different"
         assert "off a plasmid" in d.note
 
-    def test_the_modal_relative_context_is_the_comparator(self):
+    def test_modal_relative_context_is_the_comparator(self):
         q = {"x": context("x", "plasmid", "IS_Tn")}
         rels = {"R1": {"x": context("x", "plasmid", "IS_Tn")},
                 "R2": {"x": context("x", "plasmid", "IS_Tn")},
@@ -192,7 +256,7 @@ class TestCompare:
         assert d.verdict == "same"
         assert d.relative_contexts.startswith("plasmid/IS_Tn x2")
 
-    def test_draft_relatives_do_not_fake_a_move_for_chromosomal_genes(self):
+    def test_draft_relatives_do_not_fake_a_move(self):
         # A complete query calls its chromosome "chromosome"; a draft
         # relative can only say "unplaced". Both mean not-on-a-plasmid, so
         # an intrinsic gene like fosA must not be flagged as having moved.
@@ -207,7 +271,35 @@ class TestCompare:
         rels = {"R1": {"x": context("x", "plasmid", "IS_Tn")}}
         assert mge.compare(q, rels)[0].verdict == "same"
 
-    def test_a_gene_no_relative_carries_cannot_be_compared(self):
+    def test_relative_order_does_not_decide_the_verdict(self):
+        # Two relatives either way: whichever happened to be listed first
+        # used to become the comparator, and with it the answer.
+        q = {"x": context("x", "plasmid", "IS_Tn")}
+        rels = {"R1": {"x": context("x", "plasmid", "IS_Tn")},
+                "R2": {"x": context("x", "plasmid", "IS_Tn")},
+                "R3": {"x": context("x", "chromosome", "Integron")},
+                "R4": {"x": context("x", "chromosome", "Integron")}}
+        verdicts = {mge.compare(q, dict(reversed(list(rels.items()))))[0]
+                    .verdict, mge.compare(q, rels)[0].verdict}
+        assert verdicts == {"same"}
+
+    def test_tie_the_query_does_not_share_is_a_difference(self):
+        q = {"x": context("x", "plasmid", "Conjugative_element")}
+        rels = {"R1": {"x": context("x", "plasmid", "IS_Tn")},
+                "R2": {"x": context("x", "chromosome", "Integron")}}
+        [d] = mge.compare(q, rels)
+        assert d.verdict == "different"
+
+    def test_summary_lists_contexts_in_a_fixed_order(self):
+        q = {"x": context("x", "plasmid", "IS_Tn")}
+        rels = {"R1": {"x": context("x", "unplaced", "none")},
+                "R2": {"x": context("x", "plasmid", "Integron")}}
+        [one] = mge.compare(q, rels)
+        [other] = mge.compare(q, dict(reversed(list(rels.items()))))
+        assert one.relative_contexts == other.relative_contexts
+        assert one.relative_contexts == "plasmid/Integron x1; unplaced/none x1"
+
+    def test_gene_no_relative_carries_cannot_be_compared(self):
         q = {"newgene": context("newgene", "plasmid", "IS_Tn")}
         [d] = mge.compare(q, {"R1": {"other": context("other", "chromosome",
                                                       "none")}})
@@ -220,7 +312,7 @@ class TestCompare:
 
 
 class TestProfiles:
-    def test_a_download_that_fails_its_checksum_is_refused(self, tmp_path,
+    def test_download_that_fails_its_checksum_is_refused(self, tmp_path,
                                                            monkeypatch):
         def fake_download(session, url, dest):
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -232,23 +324,198 @@ class TestProfiles:
             mge.profiles(object(), tmp_path)
         assert not (tmp_path / "promge" / "hmms.tgz").exists()
 
-    def test_cutoffs_are_read_from_the_cached_profiles(self, tmp_path):
-        home = tmp_path / "promge"
-        home.mkdir()
-        (home / "promge.hmm").write_text(
-            "HMMER3/f\nNAME  huh_y2\nLENG  386\nGA    50.42 50.42\n//\n"
-            "HMMER3/f\nNAME  c2_n1ser\nLENG  189\nGA    106.90 106.90\n//\n")
+    def test_cutoffs_are_read_from_each_profile(self, tmp_path, monkeypatch):
+        # Read from the profile's own record rather than by counting GA
+        # lines in a file, so nothing can shift the pairing.
+        monkeypatch.setattr(mge, "_fetch_pfam", lambda session, home: None)
+        monkeypatch.setattr(mge, "_fetch_inti", lambda session, home: None)
+        home = tmp_path / "promge" / "hmm"
+        home.mkdir(parents=True)
+        write_profile(home / "a.hmm", "huh_y2", 50.42)
+        write_profile(home / "b.hmm", "c2_n1ser", 106.90)
         prof = mge.profiles(object(), tmp_path)
-        assert prof.cutoffs == {"huh_y2": 50.42, "c2_n1ser": 106.90}
+        assert prof.cutoffs == pytest.approx({"huh_y2": 50.42,
+                                              "c2_n1ser": 106.90})
+
+    def test_added_profiles_are_searched_with_the_promge_ones(
+            self, tmp_path, monkeypatch):
+        monkeypatch.setattr(mge, "_fetch_inti", lambda session, home: None)
+
+        def fake_pfam(session, home):
+            write_profile(home / "PF01609.hmm", "DDE_Tnp_1", 23.0)
+            write_profile(home / "PF03354.hmm", "TerL_ATPase", 21.0)
+
+        monkeypatch.setattr(mge, "_fetch_pfam", fake_pfam)
+        home = tmp_path / "promge" / "hmm"
+        home.mkdir(parents=True)
+        write_profile(home / "a.hmm", "huh_y2", 50.42)
+        prof = mge.profiles(object(), tmp_path)
+        assert prof.cutoffs == pytest.approx({"huh_y2": 50.42,
+                                              "DDE_Tnp_1": 23.0,
+                                              "TerL_ATPase": 21.0})
+        # The marker is flagged as such; the transposase is not.
+        assert prof.markers == {"TerL_ATPase"}
+        assert prof.digest
+        assert len(prof.paths) == 3
+
+    def test_digest_changes_when_a_profile_is_added(self, tmp_path,
+                                                        monkeypatch):
+        # The digest is the search's cache key, so a set that gained a
+        # profile must not read back an answer found without it.
+        monkeypatch.setattr(mge, "_fetch_inti", lambda session, home: None)
+        monkeypatch.setattr(mge, "_fetch_pfam", lambda session, home: None)
+        home = tmp_path / "promge" / "hmm"
+        home.mkdir(parents=True)
+        write_profile(home / "a.hmm", "huh_y2", 50.42)
+        before = mge.profiles(object(), tmp_path).digest
+        write_profile(home / "b.hmm", "c2_n1ser", 106.90)
+        assert mge.profiles(object(), tmp_path).digest != before
+
+    def test_integron_model_is_stored_in_the_current_format(
+            self, tmp_path, monkeypatch):
+        # IntegronFinder publishes intI_Cterm as HMMER3/b [3.0], which
+        # HMMER 3.4 will not read beside current models, and with CRLF
+        # line endings. The real published file is the fixture, so this
+        # covers the format and the line endings at once.
+        published = LEGACY_INTI.read_bytes()
+        assert published.startswith(b"HMMER3/b [3.0")
+        assert b"\r\n" in published
+
+        def fake_download(session, url, dest):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(published)
+            return dest
+
+        monkeypatch.setattr(mge, "download", fake_download)
+        home = tmp_path / "extra"
+        home.mkdir(parents=True)
+        mge._fetch_inti(object(), home)
+        stored = (home / "intI.hmm").read_bytes()
+        assert stored.startswith(b"HMMER3/f")
+        with pyhmmer.plan7.HMMFile(io.BytesIO(stored)) as handle:
+            assert [mge._profile_name(h) for h in handle] == [mge.INTI_PROFILE]
+
+    def test_integron_model_is_pinned_by_md5(self, tmp_path, monkeypatch):
+        # The fixture is the file the pinned MD5 names, unmonkeypatched.
+        assert (hashlib.md5(LEGACY_INTI.read_bytes()).hexdigest()
+                == mge.INTI_MD5)
+
+    def test_integron_model_that_will_not_parse_is_skipped(
+            self, tmp_path, monkeypatch):
+        # Losing one profile should cost coverage, not the whole run.
+        def fake_download(session, url, dest):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"not an HMM")
+            return dest
+
+        monkeypatch.setattr(mge, "download", fake_download)
+        monkeypatch.setattr(mge, "INTI_MD5",
+                            hashlib.md5(b"not an HMM").hexdigest())
+        home = tmp_path / "extra"
+        home.mkdir(parents=True)
+        mge._fetch_inti(object(), home)
+        assert not (home / "intI.hmm").exists()
+        assert not (home / "intI.hmm.part").exists()
+
+    def test_awkward_bytes_in_a_profile(self, tmp_path,
+                                                         monkeypatch):
+        # These profiles were once concatenated into one file, and that
+        # made two hazards out of nothing: a model with CRLF endings and
+        # one with no trailing newline each produced a file HMMER refused
+        # while hmmstat still read it. Each file is now parsed on its own,
+        # so both load.
+        monkeypatch.setattr(mge, "_fetch_pfam", lambda session, home: None)
+        monkeypatch.setattr(mge, "_fetch_inti", lambda session, home: None)
+        home = tmp_path / "promge" / "hmm"
+        home.mkdir(parents=True)
+        write_profile(home / "a.hmm", "huh_y2", 50.42, line_ending=b"\r\n")
+        write_profile(home / "b.hmm", "c2_n1ser", 106.90, final_newline=False)
+        prof = mge.profiles(object(), tmp_path)
+        assert set(prof.cutoffs) == {"huh_y2", "c2_n1ser"}
+
+    def test_profile_without_a_cutoff_is_refused(self, tmp_path,
+                                                   monkeypatch):
+        # Without a GA line the search has no threshold for that profile
+        # and would report nothing from it, which is a silent blind spot.
+        monkeypatch.setattr(mge, "_fetch_inti", lambda session, home: None)
+        monkeypatch.setattr(
+            mge, "_fetch_pfam",
+            lambda session, home: write_profile(home / "x.hmm", "DDE_Tnp_1"))
+        home = tmp_path / "promge" / "hmm"
+        home.mkdir(parents=True)
+        write_profile(home / "a.hmm", "huh_y2", 50.42)
+        with pytest.raises(mge.ExternalToolError, match="gathering"):
+            mge.profiles(object(), tmp_path)
+
+
+class TestCallingGenes:
+    def test_defline_is_prodigals_own(self, tmp_path):
+        faa = tmp_path / "out.faa"
+        mge._translate(GENOME, faa)
+        deflines = [line for line in faa.read_text().splitlines()
+                    if line.startswith(">")]
+        assert deflines, "no proteins called"
+        # <id> # <start> # <stop> # <strand> # ID=<seq>_<gene>;...
+        assert mge._PRODIGAL_COORDS.match(deflines[0][1:])
+        assert ";partial=" in deflines[0]
+
+    def test_sequence_serial_counts_from_one(self, tmp_path):
+        # pyrodigal takes it from a counter on the GeneFinder, so it
+        # depends on how many sequences that finder has seen. The search
+        # cache is keyed on this file's digest, so the value has to come
+        # from the contig's position instead and stay put.
+        faa = tmp_path / "out.faa"
+        mge._translate(GENOME, faa)
+        serials = {line.split("ID=")[1].split("_")[0]
+                   for line in faa.read_text().splitlines()
+                   if line.startswith(">")}
+        contigs = len(mge._sequences(GENOME))
+        assert serials == {str(i) for i in range(1, contigs + 1)}
+
+    def test_translating_twice_gives_the_same_bytes(self, tmp_path):
+        first, second = tmp_path / "a.faa", tmp_path / "b.faa"
+        mge._translate(GENOME, first)
+        mge._translate(GENOME, second)
+        assert first.read_bytes() == second.read_bytes()
+
+    def test_genome_too_short_to_train_on_is_reported(self, tmp_path):
+        tiny = tmp_path / "tiny.fna"
+        tiny.write_text(">c1\n" + "ATGC" * 100 + "\n")
+        with pytest.raises(mge.ExternalToolError, match="cannot call genes"):
+            mge._translate(tiny, tmp_path / "out.faa")
+
+    def test_empty_fasta_is_reported(self, tmp_path):
+        empty = tmp_path / "empty.fna"
+        empty.write_text("")
+        with pytest.raises(mge.ExternalToolError, match="no sequence"):
+            mge._translate(empty, tmp_path / "out.faa")
+
+    def test_contig_is_the_deflines_first_token(self, tmp_path):
+        fasta = tmp_path / "x.fna"
+        fasta.write_text(">c1 Escherichia coli plasmid p1\nACGT\n")
+        assert mge._sequences(fasta) == [("c1", "ACGT")]
 
 
 class TestSubfamilyMap:
     def test_every_profile_proMGE_ships_is_mapped(self):
-        assert set(mge.SUBFAMILIES) == {
-            "huh_y1", "huh_y2", "c1_n1ser", "c2_n1ser", "c3_n1ser",
-            "Casposons"}
+        assert {"huh_y1", "huh_y2", "c1_n1ser", "c2_n1ser", "c3_n1ser",
+                "Casposons"} <= set(mge.SUBFAMILIES)
 
-    def test_relaxases_and_conjugative_recombinases_mark_plasmids(self):
+    def test_every_added_profile_is_mapped_too(self):
+        # A profile searched but unmapped would be reported under its raw
+        # Pfam name as "Unclassified", which is how a silent gap in the
+        # map would look in the output.
+        added = {name for name, _ in mge.PFAM_ENZYMES.values()}
+        assert added <= set(mge.SUBFAMILIES)
+        assert mge.INTI_PROFILE in mge.SUBFAMILIES
+
+    def test_markers_are_not_in_the_subfamily_map(self):
+        # Markers are evidence about elements, not mobility genes, and
+        # must never be reported as recombinases.
+        for name, _ in mge.PFAM_MARKERS.values():
+            assert name not in mge.SUBFAMILIES
+
+    def test_relaxases_and_ce_recombinases_mark_plasmids(self):
         assert set(mge._PLASMID_MARKERS) == {"huh_y1", "huh_y2", "ser_ce"}
 
 
@@ -259,12 +526,12 @@ def hit(contig, subfamily, start=100):
 
 
 class TestNovelSubfamilies:
-    def test_a_subfamily_no_relative_has_is_novel(self):
+    def test_subfamily_no_relative_has_is_novel(self):
         q = GenomeMge("query", {}, (hit("c1", "ser_ce"), hit("c2", "huh_y2")))
         r = GenomeMge("R1", {}, (hit("x", "huh_y2"),))
         assert mge.novel_subfamilies(q, [r]) == {"ser_ce"}
 
-    def test_nothing_is_novel_when_relatives_share_everything(self):
+    def test_nothing_novel_when_relatives_share_everything(self):
         q = GenomeMge("query", {}, (hit("c1", "ser_ce"),))
         r = GenomeMge("R1", {}, (hit("x", "ser_ce"),))
         assert mge.novel_subfamilies(q, [r]) == set()
@@ -284,12 +551,12 @@ class TestContigsOfInterest:
         assert gained == {"c1": ["blaKPC-2"]}
         assert novel == {"c2": ["ser_ce"]}
 
-    def test_a_gained_gene_with_no_context_is_skipped(self):
+    def test_gained_gene_with_no_context_is_skipped(self):
         q = GenomeMge("query", {}, ())
         gained, _ = mge.contigs_of_interest(q, ["ghost"], {}, set())
         assert gained == {}
 
-    def test_several_gained_genes_on_one_contig_are_grouped(self):
+    def test_gained_genes_on_one_contig_are_grouped(self):
         contexts = {s: MgeContext("query", s, "c1", "plasmid", "none", "", -1)
                     for s in ("sul1", "aadA2")}
         gained, _ = mge.contigs_of_interest(
@@ -298,7 +565,7 @@ class TestContigsOfInterest:
 
 
 class TestWriteContigs:
-    def test_only_the_named_contigs_are_written_with_their_reason(self,
+    def test_named_contigs_are_written_with_their_reason(self,
                                                                   tmp_path):
         fasta = tmp_path / "q.fna"
         fasta.write_text(">c1 desc\nAAAA\n>c2 desc\nCCCC\n>c3\nGGGG\n")
@@ -342,7 +609,7 @@ def located(symbol, contig, start, genome="G"):
 
 
 class TestSharedContigs:
-    def test_only_contigs_with_more_than_one_gene_are_returned(self):
+    def test_only_multi_gene_contigs_are_returned(self):
         found = {"a": located("a", "c1", 10), "b": located("b", "c1", 90),
                  "c": located("c", "c2", 10)}
         assert mge.shared_contigs(found) == {"c1": ["a", "b"]}
@@ -362,7 +629,7 @@ class TestOrderColumns:
         order = mge.order_columns(cols, ctx)
         assert abs(order.index("sul1") - order.index("aadA2")) == 1
 
-    def test_a_block_follows_order_along_the_contig(self):
+    def test_block_follows_order_along_the_contig(self):
         cols = ["aadA2", "sul1"]
         ctx = {"G": {"aadA2": located("aadA2", "c1", 900),
                      "sul1": located("sul1", "c1", 100)}}
@@ -381,7 +648,7 @@ class TestOrderColumns:
         assert mge.order_columns(cols, ctx) == [
             "sul1", "qacEdelta1", "aadA2"]
 
-    def test_the_query_anchors_a_tie(self):
+    def test_query_anchors_a_tie(self):
         cols = ["a", "b"]
         ctx = {"R1": {"a": located("a", "x", 900),
                       "b": located("b", "x", 100)},
@@ -389,7 +656,7 @@ class TestOrderColumns:
                          "b": located("b", "p", 900)}}
         assert mge.order_columns(cols, ctx) == ["a", "b"]
 
-    def test_a_gene_missing_from_the_anchor_goes_after(self):
+    def test_gene_missing_from_the_anchor_goes_after(self):
         cols = ["a", "b", "c"]
         ctx = {"query": {"a": located("a", "p", 900),
                          "c": located("c", "p", 100)},
@@ -397,7 +664,7 @@ class TestOrderColumns:
         order = mge.order_columns(cols, ctx)
         assert order.index("c") < order.index("a") < order.index("b")
 
-    def test_a_block_sits_where_its_leftmost_member_sat(self):
+    def test_block_sits_where_its_leftmost_member_sat(self):
         cols = ["aaa", "bbb", "ccc", "ddd"]
         ctx = {"G": {"bbb": located("bbb", "c1", 10),
                      "ddd": located("ddd", "c1", 20)}}
@@ -431,7 +698,7 @@ class TestOrderColumns:
         cols = ["c", "a", "b"]
         assert mge.order_columns(cols, {}) == cols
 
-    def test_a_context_for_an_unknown_symbol_is_ignored(self):
+    def test_context_for_an_unknown_symbol_is_ignored(self):
         cols = ["a"]
         ctx = {"G": {"ghost": located("ghost", "c1", 1),
                      "a": located("a", "c1", 2)}}
@@ -441,25 +708,40 @@ class TestOrderColumns:
 class TestMgeTypes:
     """proMGE's recombinase subfamily -> MGE type associations."""
 
-    def test_a_single_type_subfamily(self):
+    def test_single_type_subfamily(self):
         assert mge.mge_types("ser_tn") == ("IS_Tn",)
 
-    def test_a_shared_subfamily_keeps_both_possibilities(self):
+    def test_shared_subfamily_keeps_both_possibilities(self):
         # proMGE separates CE from mobility island by conjugation
         # machinery in the neighbourhood, which this tool does not seek.
         assert mge.mge_types("ser_ce") == ("Conjugative_element",
                                            "Mobility_island")
         assert mge.mge_types("ser_lsr") == ("Phage", "Phage_like")
 
-    def test_the_comparison_class_is_the_first_type(self):
-        # SUBFAMILIES carries the class that genome comparisons key on; it
-        # must be one of the types the subfamily is associated with.
+    def test_single_type_subfamily_is_classed_by_its_enzyme(self):
+        # Where a subfamily has one possible type the enzyme settles it,
+        # and that type is the class comparisons key on.
         for subfamily, mge_class in mge.SUBFAMILIES.values():
             types = mge.mge_types(subfamily)
             assert types, f"{subfamily} has no MGE types"
-            assert mge_class == types[0]
+            if len(types) == 1:
+                assert mge_class == types[0]
+                assert subfamily in mge.SETTLED_BY_ENZYME
 
-    def test_an_unknown_subfamily_has_no_types(self):
+    def test_multi_type_subfamily_claims_nothing(self):
+        # These are the hits V2 showed the old map got wrong; they carry
+        # no type until classify() finds marker evidence for one.
+        for subfamily, mge_class in mge.SUBFAMILIES.values():
+            if len(mge.mge_types(subfamily)) > 1:
+                assert mge_class == mge.UNRESOLVED
+                assert subfamily not in mge.SETTLED_BY_ENZYME
+
+    def test_subfamilies_needing_context_are_ambiguous(self):
+        needs = {sf for sf in mge.SUBFAMILY_TYPES
+                 if sf not in mge.SETTLED_BY_ENZYME}
+        assert needs == {"ser_ce", "ser_lsr", "tyr_rec"}
+
+    def test_unknown_subfamily_has_no_types(self):
         assert mge.mge_types("not_a_subfamily") == ()
 
 
@@ -470,11 +752,11 @@ class TestCellular:
         for subfamily, _ in mge.SUBFAMILIES.values():
             assert not mge.is_cellular(subfamily)
 
-    def test_a_cellular_subfamily_is_recognised(self, monkeypatch):
+    def test_cellular_subfamily_is_recognised(self, monkeypatch):
         monkeypatch.setitem(mge.SUBFAMILY_TYPES, "xer", (mge.CELLULAR,))
         assert mge.is_cellular("xer")
 
-    def test_an_unknown_subfamily_is_not_called_cellular(self):
+    def test_unknown_subfamily_is_not_called_cellular(self):
         # No information is not the same as "host function".
         assert not mge.is_cellular("not_a_subfamily")
 
@@ -492,7 +774,7 @@ class TestRecombinaseIdentity:
         return AmrElement(symbol=symbol, contig=contig, start=start,
                           stop=start + 800)
 
-    def test_the_nearest_recombinase_is_recorded(self):
+    def test_nearest_recombinase_is_recorded(self):
         genome = GenomeMge(
             accession="G", recombinases=[self._hit("p1", "c1", 1_000)],
             replicons={"c1": Replicon(name="c1", length=200_000,
@@ -529,3 +811,176 @@ class TestRecombinaseIdentity:
                                       kind="plasmid", basis="defline")})
         found = mge.contexts(genome, [self._element("a", "c1", 3_000)])
         assert mge.association(found[0]) == (True, "Conjugative_element")
+
+
+def marker(contig, kind, start=100, model="TerL_ATPase"):
+    return Marker(protein=f"{contig}_{start}", contig=contig, start=start,
+                  stop=start + 300, model=model, kind=kind, score=100.0)
+
+
+class TestTypingAnElementFromItsNeighbours:
+    """classify() decides the element type from context, not the subfamily."""
+
+    def test_self_settling_enzyme_is_left_alone(self):
+        # A DDE transposase is an IS or a Tn whatever sits beside it, so
+        # a phage gene in range must not relabel it.
+        hits = [hit("c1", "dde_tnp", start=1000)]
+        typed = mge.classify(hits, [marker("c1", "phage", start=2000)])
+        assert typed[0].mge_class == "IS_Tn"
+        assert typed[0].basis == "enzyme class"
+
+    def test_conjugation_machinery_names_a_conjugative_element(self):
+        hits = [hit("c1", "ser_ce", start=1000)]
+        typed = mge.classify(
+            hits, [marker("c1", "conjugation", start=5000,
+                          model="T4SS-DNA_transf")])
+        assert typed[0].mge_class == "Conjugative_element"
+        assert typed[0].basis == "conjugation genes nearby"
+
+    def test_phage_structural_genes_name_a_phage(self):
+        hits = [hit("c1", "ser_lsr", start=1000)]
+        typed = mge.classify(hits, [marker("c1", "phage", start=5000)])
+        assert typed[0].mge_class == "Phage"
+        assert typed[0].basis == "phage genes nearby"
+
+    def test_no_marker_stays_unresolved(self):
+        # The central change: the tool no longer names the subfamily's
+        # usual type when nothing supports it.
+        typed = mge.classify([hit("c1", "ser_ce", start=1000)], [])
+        assert typed[0].mge_class == mge.UNRESOLVED
+        assert typed[0].basis == "no marker in range"
+
+    def test_marker_too_far_away_does_not_count(self):
+        hits = [hit("c1", "ser_ce", start=1000)]
+        far = marker("c1", "conjugation", start=1000 + mge.MARKER_WINDOW * 2)
+        assert mge.classify(hits, [far])[0].mge_class == mge.UNRESOLVED
+
+    def test_marker_on_another_contig_does_not_count(self):
+        hits = [hit("c1", "ser_ce", start=1000)]
+        typed = mge.classify(hits, [marker("c2", "conjugation", start=1100)])
+        assert typed[0].mge_class == mge.UNRESOLVED
+
+    def test_mixed_markers_take_the_better_supported_side(self):
+        # An ICE inside a prophage region puts both in range. Picking
+        # silently would hide that; the basis records the split.
+        hits = [hit("c1", "tyr_rec", start=10_000)]
+        markers = [marker("c1", "phage", start=11_000),
+                   marker("c1", "phage", start=12_000),
+                   marker("c1", "conjugation", start=13_000,
+                          model="TraG_N")]
+        typed = mge.classify(hits, markers)
+        assert typed[0].mge_class == "Phage"
+        assert typed[0].basis == "phage genes nearby (2 of 3 markers)"
+
+    def test_tyrosine_recombinase_alone_claims_nothing(self):
+        # Tyrosine recombinases serve phages, integrons and ICEs alike,
+        # which is why the catalytic domain alone cannot type an element.
+        typed = mge.classify([hit("c1", "tyr_rec", start=1000)], [])
+        assert typed[0].mge_class == mge.UNRESOLVED
+
+    def test_integron_integrase_needs_no_marker(self):
+        # intI is integron-specific by construction, so it needs no help.
+        typed = mge.classify([hit("c1", "intI", start=1000)], [])
+        assert typed[0].mge_class == "Integron"
+        assert typed[0].basis == "enzyme class"
+
+
+class TestChoosingBetweenProfilesThatHitOneProtein:
+    """A more specific model wins even when it scores lower."""
+
+    def test_integron_model_beats_the_bare_domain(self):
+        # Phage_integrase is the domain every tyrosine recombinase has, so
+        # it outscores intI_Cterm on an integron integrase. Taking the
+        # better score reported every integron as an unidentified
+        # tyrosine recombinase.
+        assert (mge.SUBFAMILY_SPECIFICITY["intI"]
+                > mge.SUBFAMILY_SPECIFICITY["tyr_rec"])
+
+    def test_family_level_call_beats_the_bare_domain(self):
+        for subfamily in ("dde_tnp", "huh_y1", "ser_ce"):
+            assert (mge.SUBFAMILY_SPECIFICITY.get(subfamily,
+                                                  mge.DEFAULT_SPECIFICITY)
+                    > mge.SUBFAMILY_SPECIFICITY["tyr_rec"])
+
+    def test_nothing_outranks_the_integron_model(self):
+        assert mge.SUBFAMILY_SPECIFICITY["intI"] > mge.DEFAULT_SPECIFICITY
+
+
+def transposase(start, stop, *, contig="c1", model="DDE_Tnp_1"):
+    return recombinase(contig=contig, start=start, stop=stop,
+                       subfamily="dde_tnp", mge_class="IS_Tn", model=model)
+
+
+class TestWhatCountsAsContext:
+    """The three V9 rules: per-type windows, flanking pairs, exclusions."""
+
+    def test_lone_transposase_beside_a_gene_is_not_context(self):
+        # Present, but not the arrangement that would have moved the gene.
+        g = genome([transposase(6500, 7000)])
+        [ctx] = mge.contexts(g, [element(start=5000, stop=6000)])
+        assert ctx.mge_class == "none"
+        assert ctx.subfamily == ""
+
+    def test_transposase_each_side_is_a_composite_transposon(self):
+        g = genome([transposase(1000, 2000), transposase(6500, 7000)])
+        [ctx] = mge.contexts(g, [element(start=5000, stop=6000)])
+        assert ctx.mge_class == "IS_Tn"
+        assert ctx.distance == 500
+
+    def test_flanking_copies_must_be_the_same_element(self):
+        # Two different IS families either side are not one transposon.
+        g = genome([transposase(1000, 2000, model="DDE_Tnp_1"),
+                    transposase(6500, 7000, model="DDE_Tnp_IS1")])
+        [ctx] = mge.contexts(g, [element(start=5000, stop=6000)])
+        assert ctx.mge_class == "none"
+
+    def test_flanking_copy_beyond_the_is_window_does_not_pair(self):
+        # 8 kb for IS/Tn, so a copy 20 kb away brackets nothing.
+        g = genome([transposase(6500, 7000), transposase(27_000, 28_000)])
+        [ctx] = mge.contexts(g, [element(start=5000, stop=6000)])
+        assert ctx.mge_class == "none"
+
+    def test_integron_integrase_reaches_further_than_an_is(self):
+        # intI is allowed 60 kb; a transposase would be cut off at 8 kb.
+        far = 50_000
+        g = genome([recombinase(start=far, stop=far + 500, subfamily="intI",
+                                mge_class="Integron", model="intI_Cterm")])
+        [ctx] = mge.contexts(g, [element(start=5000, stop=6000)])
+        assert ctx.mge_class == "Integron"
+
+    def test_same_distance_too_far_for_a_transposase_pair(self):
+        far = 50_000
+        g = genome([transposase(1000, 2000), transposase(far, far + 500)])
+        [ctx] = mge.contexts(g, [element(start=5000, stop=6000)])
+        assert ctx.mge_class == "none"
+
+    def test_excluded_profile_is_never_context(self):
+        # rve finds real IS elements but says little about one gene, so it
+        # is reported and withheld from association. A flanking pair of it
+        # still does not count.
+        g = genome([transposase(1000, 2000, model="rve"),
+                    transposase(6500, 7000, model="rve")])
+        [ctx] = mge.contexts(g, [element(start=5000, stop=6000)])
+        assert ctx.mge_class == "none"
+
+    def test_explicit_window_overrides_every_per_type_value(self):
+        # A flat window, as the validation sweeps pass, applies to every
+        # type, IS/Tn included -- which still need their pair.
+        g = genome([transposase(1000, 2000), transposase(27_000, 28_000)])
+        [ctx] = mge.contexts(g, [element(start=5000, stop=6000)],
+                             window=30_000)
+        assert ctx.mge_class == "IS_Tn"
+
+    def test_flat_window_can_also_narrow_a_wide_type(self):
+        far = 50_000
+        g = genome([recombinase(start=far, stop=far + 500, subfamily="intI",
+                                mge_class="Integron", model="intI_Cterm")])
+        [ctx] = mge.contexts(g, [element(start=5000, stop=6000)],
+                            window=10_000)
+        assert ctx.mge_class == "none"
+
+    def test_window_for_falls_back_to_the_default(self):
+        assert mge.window_for("tyr_rec") == mge.DEFAULT_WINDOW
+        assert mge.window_for("dde_tnp") == 8_000
+        assert mge.window_for("intI") == 60_000
+        assert mge.window_for("dde_tnp", 25_000) == 25_000

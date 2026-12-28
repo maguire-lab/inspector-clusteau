@@ -1,14 +1,13 @@
-"""Tree handling for the figure, on top of Biopython's Bio.Phylo.
+"""Tree handling for the figure, on Biopython's Bio.Phylo.
 
-PD publishes one SNP tree per cluster, with branch lengths in SNPs and tips
-labelled by PDT target accession. Those trees carry every cluster member -
-thousands of tips - so the figure prunes to the relatives actually compared
+PD publishes one SNP tree per cluster, branch lengths in SNPs and tips
+labelled by PDT accession. Those trees carry every cluster member, often
+thousands of tips, so the figure prunes to the relatives actually compared
 and grafts the query beside its closest match.
 
-The graft is an approximation and is labelled as one everywhere it appears:
-ANI places the query next to a relative, but it cannot give it a SNP branch
-length, so the query is attached at zero distance. Only the relatives'
-topology is SNP-inferred.
+The graft is an approximation: ANI places the query next to a relative but
+gives it no SNP branch length, so it is attached at zero distance. Only the
+relatives' topology is SNP-inferred, and the figure says so.
 """
 
 from __future__ import annotations
@@ -65,9 +64,9 @@ def prune_to(tree: Tree, keep: Iterable[str]) -> Tree:
 def graft_sister(tree: Tree, target: str, new_name: str) -> bool:
     """Attach `new_name` as sister to tip `target`, at zero distance.
 
-    Zero because ANI placed it, not SNPs: the query is asserted to sit beside
-    that relative, not at a measured distance from it. Returns False if the
-    target tip is absent.
+    Zero because ANI placed it, not SNPs: the query is asserted to sit
+    beside that relative, not at a measured distance from it. Returns False
+    if the target tip is absent.
     """
     for parent in tree.find_clades(order="level"):
         for index, child in enumerate(parent.clades):
@@ -83,10 +82,11 @@ def graft_sister(tree: Tree, target: str, new_name: str) -> bool:
 def ladderize(tree: Tree) -> None:
     """Order clades for a tidy figure, deterministically.
 
-    Bio.Phylo's own ladderize sorts on terminal count alone, which leaves
-    equal-sized clades in input order; PD labels every internal node '', so
-    there is nothing else to fall back on. Sorting ties on the clade's own
-    tip names makes the figure identical however the Newick was written.
+    Bio.Phylo's ladderize sorts on terminal count alone and leaves
+    equal-sized clades in input order, and PD labels every internal node
+    '', so there is nothing else to fall back on. Ties are broken on the
+    clade's own tip names, which makes the figure identical however the
+    Newick was written.
     """
     for clade in tree.find_clades(order="postorder"):
         if clade.clades:
@@ -117,10 +117,9 @@ def neighbour_joining(names: Sequence[str],
     """A tree from an ANI distance matrix, for sources with no tree of own.
 
     PD publishes a SNP tree per cluster; AllTheBacteria publishes none, so
-    the relatives are joined on 100 - ANI instead. The result is a
-    distance tree, not a phylogeny: it has no model of evolution behind it
-    and its branch lengths are percent nucleotide divergence. Treat it as
-    a guide to who resembles whom.
+    the relatives are joined on 100 - ANI. The result is a distance tree,
+    not a phylogeny: no model of evolution behind it and branch lengths in
+    percent nucleotide divergence. A guide to who resembles whom.
     """
     if len(names) < 2:
         raise ValueError("a tree needs at least two genomes")

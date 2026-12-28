@@ -1,8 +1,7 @@
 """The phylogeny figure: pruned SNP tree, grafted query, resistome grid.
 
-Bio.Phylo lays the tree out and matplotlib draws it, so the only thing here
-is the arrangement: a tree panel beside a presence/absence panel sharing one
-y axis.
+Bio.Phylo lays the tree out and matplotlib draws it. What is here is the
+arrangement: a tree panel beside a presence/absence panel on one y axis.
 """
 
 from __future__ import annotations
@@ -24,6 +23,8 @@ from matplotlib.colors import ListedColormap
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch, Rectangle
 
+from inspector_clusteau.tsv import clean
+
 log = logging.getLogger(__name__)
 
 QUERY_LABEL = "QUERY"
@@ -38,11 +39,10 @@ _CB_PURPLE = "#CC78BC"
 
 BACKGROUND = "white"
 
-#: Fonts in preference order. DejaVu is matplotlib's default, so leaving it
-#: makes every figure look like every other untouched matplotlib figure; it
-#: stays last only as the guaranteed fallback. Helvetica and Arial cover
-#: macOS and Windows, Nimbus Sans and Liberation Sans their metric-compatible
-#: free equivalents on Linux.
+#: Fonts in preference order. Helvetica and Arial cover macOS and Windows,
+#: Nimbus Sans and Liberation Sans are the metric-compatible free
+#: equivalents on Linux. DejaVu is matplotlib's default and is last, as the
+#: fallback that is always there.
 _SANS = ("Helvetica", "Arial", "Nimbus Sans", "Liberation Sans",
          "Helvetica Neue", "DejaVu Sans")
 _MONO = ("Source Code Pro", "IBM Plex Mono", "Menlo", "Consolas",
@@ -67,7 +67,7 @@ _STYLE: Any = {
 _QUERY = _CB_VERMILLION   # the query itself
 _SHARED = _CB_BLUE        # relative carries it, so does the query
 _GAINED = _CB_PURPLE      # relative carries it, the query does not
-#: Not a palette hue: an empty cell is background, so it must recede.
+#: Grey, not a palette hue: an empty cell is background.
 _ABSENT = "#EAEAEA"
 
 #: Mobile-element overlay: one dot in the middle of the cell. White, since
@@ -80,9 +80,9 @@ _DOT_SIZE = 11
 _LINK = "#555555"
 _LINK_WIDTH = 1.6
 
-#: An absence in a fragmented assembly is hatched rather than tinted: the
-#: hues carry findings, and "we cannot tell" is not one. Hatching also
-#: survives any kind of colour blindness, and greyscale printing.
+#: An absence in a fragmented assembly is hatched, not tinted: the hues
+#: are for findings, and this is the absence of one. Hatching also survives
+#: colour blindness and greyscale printing.
 _UNSURE_HATCH = "/////"
 _UNSURE_EDGE = "#AAAAAA"
 
@@ -107,11 +107,47 @@ class TipAnnotation:
         return f"{self.label}\n{self.detail}" if self.detail else self.label
 
 
+#: Candidates for the one context field shown beside year and location.
+#: PD populates these unevenly by organism group, so a figure picks
+#: whichever is filled in for most of the isolates actually plotted rather
+#: than showing three mostly-empty columns. Ties prefer the earlier field.
+TIP_CONTEXT = ("epi_type", "isolation_source", "host_disease")
+
+#: Keeps one long free-text field from stretching the whole figure.
+TIP_FIELD_CHARS = 26
+
+
+def best_context(rows: Sequence[Mapping[str, str]]) -> str | None:
+    """The most complete of the context fields across these isolates."""
+    filled = {name: sum(1 for row in rows if clean(row.get(name)))
+              for name in TIP_CONTEXT}
+    best = max(TIP_CONTEXT,
+               key=lambda name: (filled[name], -TIP_CONTEXT.index(name)))
+    return best if filled[best] else None
+
+
+def tip_detail(row: Mapping[str, str], context: str | None) -> str:
+    """Year, place and the chosen context field, as one line."""
+    parts = []
+    year = clean(row.get("collection_date"))[:4]
+    if year.isdigit():
+        parts.append(year)
+    location = clean(row.get("geo_loc_name"))
+    if location:
+        parts.append(location)
+    value = clean(row.get(context)) if context else ""
+    if value:
+        if len(value) > TIP_FIELD_CHARS:
+            value = value[:TIP_FIELD_CHARS - 1] + "\u2026"
+        parts.append(value)
+    return " \u00b7 ".join(parts)
+
+
 def _unsure(symbol: str, ann: TipAnnotation, caveat: str) -> bool:
     """Whether this cell's emptiness is an absence or just a gap.
 
-    Presence is always trustworthy, however poor the assembly, so only an
-    empty cell in a fragmented genome is in doubt.
+    Presence is trustworthy however poor the assembly, so only an empty
+    cell in a fragmented genome is in doubt.
     """
     return bool(caveat) and symbol not in ann.elements
 
@@ -130,47 +166,45 @@ def render(tree: Tree, annotations: Mapping[str, TipAnnotation],
            path: Path, *, title: str, png: Path | None = None,
            scale_unit: str = "SNPs",
            mobile: Mapping[str, set[str]] | None = None,
-           mobile_window: int = 0,
            contigs: Mapping[str, Mapping[str, Sequence[str]]] | None = None,
            fragmented: Mapping[str, str] | None = None,
            inconclusive: set[str] | None = None,
            ) -> Path:
     """Write the figure. `columns` is the element order, left to right.
 
-    `mobile` maps a tip name to the elements that sit within the window of a
-    recombinase in that genome; those cells get a dot. A tip missing from it
-    was not annotated, which is said on the figure rather than left to look
+    `mobile` maps a tip name to the elements within a recombinase's window
+    in that genome; those cells get a dot. A tip missing from it was not
+    annotated, which the figure says outright instead of leaving it to look
     like an absence.
 
-    `contigs` maps a tip to its contigs that carry more than one of these
-    genes, each listing them; those genes are joined by a bar.
+    `contigs` maps a tip to those of its contigs carrying more than one of
+    these genes, each listing them; those genes are joined by a bar.
 
     `fragmented` maps a tip to why its assembly cannot be argued from. Its
-    genes are still shown; only its empty cells are hatched, since they may
-    be gaps in the assembly rather than true absences. `inconclusive` names
-    the elements whose gain or loss therefore cannot be claimed, whose
-    labels stay neutral.
+    genes are still shown and only its empty cells are hatched, since they
+    may be gaps. `inconclusive` names the elements whose gain or loss
+    therefore cannot be claimed; their labels stay neutral.
     """
     with plt.rc_context(_STYLE):
         return _render(tree, annotations, columns, verdicts, path,
                        title=title, png=png, scale_unit=scale_unit,
                        fragmented=fragmented,
                        inconclusive=inconclusive or set(),
-                       mobile=mobile, mobile_window=mobile_window,
+                       mobile=mobile,
                        contigs=contigs)
 
 
 def _mobile_legend(mobile: Mapping[str, set[str]] | None,
-                   window: int,
                    unannotated: Sequence[str]) -> list[Patch | Line2D]:
     """Legend entries for the mobile-element overlay, if there is one."""
     if not mobile:
         return []
-    label = (f"recombinase within {window // 1000:,} kb"
-             if window else "recombinase nearby")
+    # No distance quoted: how near counts depends on the element type, so
+    # one number would misdescribe most of the dots. See the report.
     entries: list[Patch | Line2D] = [
         Line2D([0], [0], marker="o", color="none",
-               markerfacecolor="#555555", markersize=4, label=label),
+               markerfacecolor="#555555", markersize=4,
+               label="recombinase nearby"),
         Line2D([0], [0], color=_LINK, linewidth=_LINK_WIDTH,
                label="same contig")]
     if unannotated:
@@ -183,14 +217,15 @@ def _render(tree: Tree, annotations: Mapping[str, TipAnnotation],
             columns: Sequence[str], verdicts: Mapping[str, str],
             path: Path, *, title: str, png: Path | None,
             scale_unit: str, mobile: Mapping[str, set[str]] | None,
-            mobile_window: int,
             contigs: Mapping[str, Mapping[str, Sequence[str]]] | None,
             fragmented: Mapping[str, str] | None = None,
             inconclusive: set[str] | None = None) -> Path:
     order = [t.name for t in tree.get_terminals()]
     n_rows, n_cols = len(order), len(columns)
-    query_elements = next(
-        (a.elements for a in annotations.values() if a.is_query), set())
+    # Every query's genes together: a batch figure carries more than one,
+    # and a relative's gene is "shared" if any of them has it.
+    query_elements = set().union(
+        *(a.elements for a in annotations.values() if a.is_query), set())
 
     label_chars = max((len(line) for a in annotations.values()
                        for line in a.text.split("\n")), default=10)
@@ -232,16 +267,14 @@ def _render(tree: Tree, annotations: Mapping[str, TipAnnotation],
     ax_grid.set_ylim(n_rows + 0.5, 0.5)
     ax_tree.set_yticks([])
 
-    # Mark the query's branch: it was placed by ANI, not inferred.
-    query_row = next((i for i, name in enumerate(order)
-                      if annotations.get(name, None)
-                      and annotations[name].is_query), None)
-    if query_row is not None:
-        depths = tree.depths()
-        tip = next(t for t in tree.get_terminals()
-                   if t.name == order[query_row])
-        ax_tree.plot([depths[tip]], [query_row + 1], marker="o",
-                     markersize=5, color=_QUERY, zorder=5)
+    # Mark each query's branch: it was placed by ANI, not inferred.
+    depths = tree.depths()
+    for row, name in enumerate(order):
+        if not annotations[name].is_query:
+            continue
+        tip = next(t for t in tree.get_terminals() if t.name == name)
+        ax_tree.plot([depths[tip]], [row + 1], marker="o", markersize=5,
+                     color=_QUERY, zorder=5)
 
     matrix = [[_cell_state(symbol, annotations[name], query_elements)
                for symbol in columns] for name in order]
@@ -336,9 +369,14 @@ def _render(tree: Tree, annotations: Mapping[str, TipAnnotation],
     # Only the states this figure actually uses: on a differences-only
     # panel there may be no shared cell to explain.
     shown = {state for row in matrix for state in row}
-    states = [(_QUERY_I, _QUERY, "carried by the query"),
-              (_SHARED_I, _SHARED, "shared with the query"),
-              (_GAINED_I, _GAINED, "absent from the query"),
+    # One query or several: a batch figure has no single "the query" to
+    # read a row against, and saying so would be wrong rather than terse.
+    many = sum(1 for a in annotations.values() if a.is_query) > 1
+    subject = "a query" if many else "the query"
+    states = [(_QUERY_I, _QUERY, f"carried by {subject}"),
+              (_SHARED_I, _SHARED, f"shared with {subject}"),
+              (_GAINED_I, _GAINED, ("absent from every query" if many
+                                    else "absent from the query")),
               (_ABSENT_I, _ABSENT, "absent")]
 
     fig.legend(handles=[
@@ -346,8 +384,8 @@ def _render(tree: Tree, annotations: Mapping[str, TipAnnotation],
           for state, colour, text in states if state in shown),
         *unsure_legend,
         Line2D([0], [0], marker="o", color=_QUERY, linestyle="",
-               label="query, placed by ANI"),
-        *_mobile_legend(mobile, mobile_window, unannotated),
+               label=f"{'queries' if many else 'query'}, placed by ANI"),
+        *_mobile_legend(mobile, unannotated),
     ],
         loc="upper left", bbox_to_anchor=(legend_x, 1 - head_in / fig_h),
         frameon=False, fontsize=7.5, handlelength=1.2)

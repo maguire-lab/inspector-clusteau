@@ -38,12 +38,10 @@ def compare(query: Path, references: dict[str, Path], workdir: Path, *,
             batch_size: int | None = None) -> list[AniHit]:
     """ANI of `query` against each reference, best match first.
 
-    `references` maps assembly accession to a local FASTA (skani reads gzip
-    natively). Accessions are recovered by path, so the caller controls naming.
-
-    References are compared in batches of `batch_size` to bound peak memory;
-    the default holds one call to about `DEFAULT_MEMORY_GB`. Results do not
-    depend on the batching.
+    `references` maps assembly accession to a local FASTA (skani reads gzip).
+    Accessions come back by path, so the caller controls naming. References
+    go in batches of `batch_size` to bound peak memory, the default keeping
+    one call near `DEFAULT_MEMORY_GB`. Batching does not change the results.
     """
     if not references:
         return []
@@ -110,11 +108,9 @@ def triangle(genomes: Mapping[str, Path], workdir: Path, *,
              threads: int = 3) -> tuple[list[str], list[list[float]]]:
     """All-against-all ANI distances, as a lower-triangular matrix.
 
-    AllTheBacteria publishes no per-cluster tree, so the figure's tree has
-    to be built from the genomes themselves. skani is already here for the
-    PD screen, and `--distance` gives 100 - ANI, which is what a distance
-    method wants. Returns the names in matrix order and the triangle,
-    row i holding i + 1 values with 0.0 on the diagonal.
+    For the sources that publish no tree. skani `--distance` gives 100 - ANI,
+    which is what a distance method wants. Returns the names in matrix order
+    and the triangle, row i holding i + 1 values with 0.0 on the diagonal.
     """
     workdir.mkdir(parents=True, exist_ok=True)
     listing = workdir / "triangle_input.txt"
