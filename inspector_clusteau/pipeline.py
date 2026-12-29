@@ -605,16 +605,9 @@ def _draw(results: report.Results, shape: _Phylogeny) -> Path:
                                             results.mge.contexts)
                if s in shown]
 
-    context = figure.best_context([n.row for n in shape.placed])
-    if context:
-        log.info("figure: labelling tips with year, location and %s", context)
     tips = {figure.QUERY_LABEL: figure.TipAnnotation(
-        label="QUERY", elements=query_symbols, is_query=True)}
-    for neighbour in shape.placed:
-        tips[neighbour.name] = figure.TipAnnotation(
-            label=neighbour.relative.asm_acc,
-            detail=figure.tip_detail(neighbour.row, context),
-            elements=set(on_figure[neighbour.name]))
+                label="QUERY", elements=query_symbols, is_query=True),
+            **figure.relative_tips(shape.placed, on_figure)}
 
     called = analysis.verdicts(query_symbols, on_figure, hedges,
                                hedges.get(QUERY, ""))

@@ -9,10 +9,10 @@ PD's SNP tree, one query on an ANI tree, and several queries of a batch.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import matplotlib
 
@@ -30,6 +30,9 @@ from matplotlib.patches import Patch, Rectangle
 from inspector_clusteau import mge, phylo
 from inspector_clusteau.models import MgeContext
 from inspector_clusteau.tsv import clean
+
+if TYPE_CHECKING:
+    from inspector_clusteau.sources import Neighbour
 
 log = logging.getLogger(__name__)
 
@@ -73,6 +76,22 @@ _ABSENT = "#EAEAEA"   # grey, not a palette hue: an empty cell is background
 # Cell states, in the order the colours above are mapped to them.
 _ABSENT_I, _SHARED_I, _GAINED_I, _QUERY_I = range(4)
 
+#: A relative's name is inked by the source that offered it: source -> the
+#: ink, and how the legend names it. PD keeps the ordinary label ink, so a
+#: figure of PD relatives alone looks as it always has, and the other two
+#: are hues no cell uses. With the query's vermillion the four separate
+#: under deuteranopia, protanopia and tritanopia, and each is dark enough
+#: on white to read at label size.
+_SOURCES: dict[str, tuple[str, str]] = {
+    "pd": ("#444444", "from Pathogen Detection"),
+    "atb": ("#00856A", "from AllTheBacteria"),
+    "local": ("#8A4FB0", "from the local collection"),
+}
+
+#: Tip labels, in points: the size, and the gap between a name and the
+#: line of context beneath it.
+_LABEL_PT, _LABEL_GAP_PT = 7.5, 3.4
+
 #: Genes sharing a contig are joined by a bar under the row. Drawn in the
 #: cell's own colours it would vanish, so it sits just below the cells.
 _LINK: Any = {"color": "#555555", "linewidth": 1.6}
@@ -99,6 +118,9 @@ class TipAnnotation:
     #: Isolate context (year, place, epi type, disease), drawn beneath the
     #: label. Empty for the query, which has no PD metadata.
     detail: str = ""
+    #: Which source offered a relative, as spelled in --source; it inks
+    #: the label. Empty for a query.
+    source: str = ""
 
     @property
     def text(self) -> str:
@@ -163,6 +185,30 @@ def tip_detail(row: Mapping[str, str], context: str | None,
     return " \u00b7 ".join(parts)
 
 
+def relative_tips(neighbours: Iterable[Neighbour],
+                  elements: Mapping[str, Iterable[str]],
+                  ) -> dict[str, TipAnnotation]:
+    """One tip per relative: its accession over a line of isolate context.
+
+    Year and place are shown wherever a source publishes them. Where the
+    sample came from (epi type, isolation source, disease) is PD's alone,
+    so it is shown only when every relative is PD's: beside some tips and
+    not others, a field one source lacks reads as data missing from the
+    isolates without it.
+    """
+    neighbours = list(neighbours)
+    context = (best_context([n.row for n in neighbours])
+               if all(n.source == "pd" for n in neighbours) else None)
+    if context:
+        log.info("figure: labelling tips with year, location and %s", context)
+    return {
+        n.name: TipAnnotation(
+            label=n.relative.asm_acc or n.name, source=n.source,
+            detail=tip_detail(n.row, context),
+            elements=set(elements.get(n.name, ())))
+        for n in neighbours}
+
+
 def _unsure(symbol: str, ann: TipAnnotation, caveat: str) -> bool:
     """Whether this cell's emptiness is an absence or just a gap.
 
@@ -207,7 +253,7 @@ def write(tree: Tree, panel: Panel, differing: Sequence[str], *,
         log.info("figure: every element differs, so a differences-only "
                  "figure would repeat %s.png", stem)
     else:
-        draw(differing, f"{stem}_changes", " \u2014 differences only")
+        draw(differing, f"{stem}_changes", " (differences only)")
         log.info("figure: wrote a differences-only figure with %d of %d "
                  "element(s)", len(differing), len(panel.columns))
     return png_dir / f"{stem}.png"
@@ -236,9 +282,13 @@ def render(tree: Tree, panel: Panel, columns: Sequence[str], path: Path, *,
 
         fig.suptitle(title, x=0.03, y=1 - 0.28 / fig.get_figheight(),
                      ha="left", fontsize=11, fontweight="bold")
-        fig.legend(handles=_legend(panel, states, unannotated),
-                   loc="upper left", bbox_to_anchor=legend_at,
-                   frameon=False, fontsize=7.5, handlelength=1.2)
+        handles, headings = _headed(_legend(panel, states, unannotated))
+        legend = fig.legend(handles=handles, loc="upper left",
+                            bbox_to_anchor=legend_at, frameon=False,
+                            fontsize=7.5, handlelength=1.2)
+        for index, text in enumerate(legend.get_texts()):
+            if index in headings:
+                text.set_fontweight("bold")
 
         for target in (path, png):
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -351,16 +401,9 @@ def _draw_grid(ax: Axes, panel: Panel, order: Sequence[str],
             label.set_color(_GAINED)
     ax.xaxis.set_ticks_position("top")
 
-    ax.set_yticks(range(1, n_rows + 1))
-    ax.set_yticklabels(
-        [tips[name].text + (" *" if name in unannotated else "")
-         for name in order],
-        fontsize=7.5, family="monospace", ha="right", linespacing=1.45)
-    ax.yaxis.set_ticks_position("left")
-    for tick, name in zip(ax.get_yticklabels(), order, strict=True):
-        if tips[name].is_query:
-            tick.set_color(_QUERY)
-            tick.set_fontweight("bold")
+    ax.set_yticks([])
+    for row, name in enumerate(order, start=1):
+        _draw_label(ax, row, tips[name], starred=name in unannotated)
     ax.tick_params(length=0, pad=5)
     for spine in ax.spines.values():
         spine.set_visible(False)
@@ -402,11 +445,49 @@ def _draw_overlays(ax: Axes, panel: Panel, order: Sequence[str],
         ax.scatter(xs, ys, s=11, c="white", linewidths=0.0, zorder=4)
 
 
-def _legend(panel: Panel, states: set[int],
-            unannotated: Sequence[str]) -> list[Patch | Line2D]:
+def _draw_label(ax: Axes, row: int, tip: TipAnnotation, *,
+                starred: bool) -> None:
+    """A tip's name at the grid's left edge, its context on a line beneath.
+
+    The two are separate texts so that the name alone takes the ink: a
+    query's is bold in the query's colour, a relative's says which source
+    it came from, and the context stays neutral under either.
+    """
+    name: Any = ({"color": _QUERY, "fontweight": "bold"} if tip.is_query
+                 else {"color": _SOURCES.get(tip.source, _SOURCES["pd"])[0]})
+    lines = [(tip.label, name)]
+    if tip.detail:
+        lines.append((tip.detail, {"color": _SOURCES["pd"][0]}))
+    # The star marks the genome, so it closes whichever line comes last.
+    last, style = lines[-1]
+    lines[-1] = (last + (" *" if starred else ""), style)
+
+    # One line sits on the row; two straddle it.
+    places = ([("center", 0.0)] if len(lines) == 1 else
+              [("bottom", _LABEL_GAP_PT / 2), ("top", -_LABEL_GAP_PT / 2)])
+    for (text, style), (anchor, shift) in zip(lines, places, strict=True):
+        ax.annotate(text, xy=(0, row), xycoords=ax.get_yaxis_transform(),
+                    xytext=(-5, shift), textcoords="offset points",
+                    ha="right", va=anchor, fontsize=_LABEL_PT,
+                    family="monospace", annotation_clip=False, **style)
+
+
+def _name_key(colour: str, text: str, *, bold: bool = False) -> Line2D:
+    """A legend entry whose marker is the ink a tip's name is written in."""
+    return Line2D([0], [0], linestyle="", markersize=9, markeredgewidth=0.0,
+                  marker=r"$\mathbf{Aa}$" if bold else r"$\mathrm{Aa}$",
+                  color=colour, label=text)
+
+
+def _legend(panel: Panel, states: set[int], unannotated: Sequence[str],
+            ) -> list[tuple[str, list[Patch | Line2D]]]:
     """Entries for what this figure actually shows, and nothing else.
 
-    On a differences-only panel there may be no shared cell to explain.
+    Grouped under headings, since the symbols answer three questions: what
+    a cell's colour says about a gene, what a tip's ink and marker say
+    about a genome, and what the overlays say about an element's
+    surroundings. A section with nothing to explain is dropped, as on a
+    differences-only panel with no shared cell.
     """
     # One query or several: a batch figure has no single "the query" to
     # read a row against, and saying so would be wrong rather than terse.
@@ -417,25 +498,61 @@ def _legend(panel: Panel, states: set[int],
              (_GAINED_I, _GAINED, ("absent from every query" if many
                                    else "absent from the query")),
              (_ABSENT_I, _ABSENT, "absent")]
-    entries: list[Patch | Line2D] = [
+    elements: list[Patch | Line2D] = [
         Patch(facecolor=colour, label=text)
         for state, colour, text in cells if state in states]
     if any(panel.fragmented.values()):
-        entries.append(Patch(
+        elements.append(Patch(
             facecolor=_ABSENT, **_UNSURE,
             label="absent, but the assembly is\nfragmented: inconclusive"))
-    entries.append(Line2D(
+
+    genomes: list[Patch | Line2D] = [Line2D(
         [0], [0], marker="o", color=_QUERY, linestyle="",
-        label=f"{'queries' if many else 'query'}, placed by ANI"))
+        label=f"{'queries' if many else 'query'}, placed by ANI")]
+    # What the ink of a name means, once any name is not in the ordinary
+    # one. A figure of PD relatives alone has nothing to tell apart.
+    offered = {a.source for a in panel.tips.values() if not a.is_query}
+    if offered - {"pd"}:
+        genomes.append(_name_key(_QUERY, "a query", bold=True))
+        genomes += [_name_key(colour, text)
+                    for source, (colour, text) in _SOURCES.items()
+                    if source in offered]
+
+    context: list[Patch | Line2D] = []
     if panel.contexts:
         # No distance quoted: how near counts depends on the element type,
         # so one number would misdescribe most of the dots. See the report.
-        entries += [
+        context += [
             Line2D([0], [0], marker="o", color="none",
                    markerfacecolor="#555555", markersize=4,
                    label="recombinase nearby"),
             Line2D([0], [0], **_LINK, label="same contig")]
         if unannotated:
-            entries.append(Patch(facecolor="none", edgecolor="none",
+            context.append(Patch(facecolor="none", edgecolor="none",
                                  label="*  not annotated for MGEs"))
-    return entries
+
+    return [(title, entries) for title, entries in
+            (("elements", elements), ("genomes", genomes),
+             ("mobile-element context", context)) if entries]
+
+
+def _headed(sections: Sequence[tuple[str, Sequence[Patch | Line2D]]],
+            ) -> tuple[list[Patch | Line2D], set[int]]:
+    """One list of legend handles, and which of them are headings.
+
+    A heading is an entry with an invisible marker, so matplotlib lays it
+    out like any other; the caller draws its text in bold. Every heading
+    but the first opens with a blank line, which is what puts air between
+    one section and the last. With one section there is nothing to tell
+    apart, so the heading is left off.
+    """
+    if len(sections) < 2:
+        return [h for _, handles in sections for h in handles], set()
+    flat: list[Patch | Line2D] = []
+    headings = set()
+    for title, handles in sections:
+        headings.add(len(flat))
+        flat.append(Patch(facecolor="none", edgecolor="none",
+                          label=title if not flat else f"\n{title}"))
+        flat += handles
+    return flat, headings

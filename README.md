@@ -54,6 +54,8 @@ If you want to return all information the `--show-all` option will provide this 
 
 ![Klebsiella Query Phylogeny](https://raw.githubusercontent.com/maguire-lab/inspector-clusteau/main/docs/phylogeny.png)
 
+![Campylobacter Multiple Sources](https://raw.githubusercontent.com/maguire-lab/inspector-clusteau/main/docs/grouped.png)
+
 ## Installation
 
 [pixi](https://pixi.sh) handles the python packages and the bioconda tools:
@@ -247,13 +249,16 @@ phylogeny.png           tree of the relatives with the query placed on it,
                         annotated with the resistome: PD's SNP tree with
                         the query grafted in, or a neighbour-joining tree
                         from ANI when that tree cannot be used. Tips show
-                        year, location and whichever of epi_type /
-                        isolation_source / host_disease is filled in for
-                        most of them. Absences in a fragmented assembly are
-                        hatched; with --mge, genes sharing a contig are
-                        joined by a bar and a gene with a recombinase in
-                        range carries a dot. White background, seaborn's
-                        colourblind palette
+                        year and location and, when every relative is from
+                        PD, whichever of epi_type / isolation_source /
+                        host_disease is filled in for most of them. A
+                        query's name is bold; a relative's is coloured by
+                        the source it came from, with a key in the legend
+                        unless they are all PD's. Absences in a fragmented
+                        assembly are hatched; with --mge, genes sharing a
+                        contig are joined by a bar and a gene with a
+                        recombinase in range carries a dot. White
+                        background, seaborn's colourblind palette
 phylogeny_changes.png   the same figure with only the elements that differ
                         from the query: gains, losses, partially shared
                         genes and MGE-context changes. Elements every

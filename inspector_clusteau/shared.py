@@ -155,16 +155,10 @@ def _draw(members: Sequence[Results], outdir: Path, workdir: Path, *,
                     "built: %s", stem, exc)
         return None
 
-    context = figure.best_context([n.row for n in relatives.values()])
     tips = {name: figure.TipAnnotation(label=name, elements=carried[name],
                                        is_query=True)
             for name in queries}
-    tips.update({
-        name: figure.TipAnnotation(
-            label=neighbour.relative.asm_acc or name,
-            detail=figure.tip_detail(neighbour.row, context),
-            elements=carried[name])
-        for name, neighbour in relatives.items()})
+    tips.update(figure.relative_tips(relatives.values(), carried))
 
     columns = mge.order_columns(sorted(set().union(*carried.values())),
                                 contexts)
@@ -179,7 +173,7 @@ def _draw(members: Sequence[Results], outdir: Path, workdir: Path, *,
                  if any(s not in found for found in carried.values())]
     title = f"{len(queries)} queries sharing relatives"
     if label:
-        title = f"{title} \u2014 {label}"
+        title = f"{title}: {label}"
     return figure.write(tree, panel, differing, stem=stem, png_dir=outdir,
                         vector_dir=outdir, title=title,
                         scale_unit="ANI distance (100 - ANI)")
