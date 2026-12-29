@@ -10,11 +10,11 @@ from __future__ import annotations
 
 import logging
 import shutil
-import subprocess
 import tempfile
 import zipfile
 from pathlib import Path
 
+from inspector_clusteau import tools
 from inspector_clusteau.errors import ExternalToolError
 
 log = logging.getLogger(__name__)
@@ -102,13 +102,9 @@ class AssemblyCache:
     @staticmethod
     def _run_datasets(args: list[str]) -> bool:
         """Run the CLI. False when a batch simply held no available genome."""
-        try:
-            proc = subprocess.run(["datasets", *args], capture_output=True,
-                                  text=True, check=False)
-        except FileNotFoundError as exc:
-            raise ExternalToolError(
-                "datasets not found on PATH; `pixi install` provides it, or "
-                "`conda install -c conda-forge ncbi-datasets-cli`") from exc
+        proc = tools.run(["datasets", *args], install=(
+            "`pixi install` provides it, or "
+            "`conda install -c conda-forge ncbi-datasets-cli`"))
         if proc.returncode == 0:
             return True
         detail = (proc.stderr or proc.stdout or "").strip()

@@ -15,7 +15,7 @@ from __future__ import annotations
 import io
 import logging
 import tarfile
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 from Bio import Phylo
@@ -25,8 +25,7 @@ from Bio.Phylo.TreeConstruction import (
     DistanceTreeConstructor,
 )
 
-__all__ = ["graft_sister", "ladderize", "load_tree", "prune_to",
-           "read_bundle_newick", "tip_names", "write_newick"]
+from inspector_clusteau import ani
 
 log = logging.getLogger(__name__)
 
@@ -112,14 +111,26 @@ def read_bundle_newick(bundle: Path) -> str | None:
         return None
 
 
+def from_ani(genomes: Mapping[str, Path], workdir: Path, *,
+             threads: int) -> Tree:
+    """A neighbour-joining tree of these genomes, measured here with skani.
+
+    For any mixture of genomes: PD publishes a SNP tree per cluster, but it
+    holds that cluster's PD isolates and nothing else. Raises
+    `ExternalToolError` if skani fails and `ValueError` if there are too
+    few genomes to join.
+    """
+    names, matrix = ani.triangle(genomes, workdir, threads=threads)
+    return neighbour_joining(names, matrix)
+
+
 def neighbour_joining(names: Sequence[str],
                       rows: Sequence[Sequence[float]]) -> Tree:
-    """A tree from an ANI distance matrix, for sources with no tree of own.
+    """A tree from an ANI distance matrix, genomes joined on 100 - ANI.
 
-    PD publishes a SNP tree per cluster; AllTheBacteria publishes none, so
-    the relatives are joined on 100 - ANI. The result is a distance tree,
-    not a phylogeny: no model of evolution behind it and branch lengths in
-    percent nucleotide divergence. A guide to who resembles whom.
+    The result is a distance tree, not a phylogeny: no model of evolution
+    behind it and branch lengths in percent nucleotide divergence. A guide
+    to who resembles whom.
     """
     if len(names) < 2:
         raise ValueError("a tree needs at least two genomes")

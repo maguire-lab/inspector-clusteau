@@ -11,8 +11,6 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from inspector_clusteau.constants import USER_AGENT
-
 log = logging.getLogger(__name__)
 
 _HREF = re.compile(r'href="([^"]+)"')
@@ -28,7 +26,8 @@ def make_session(retries: int = 5) -> requests.Session:
         allowed_methods=frozenset(["GET", "HEAD"]),
     )
     session.mount("https://", HTTPAdapter(max_retries=retry, pool_maxsize=16))
-    session.headers.update({"User-Agent": USER_AGENT})
+    # A generic client name: nothing about the user or their machine.
+    session.headers.update({"User-Agent": "inspector-clusteau"})
     return session
 
 

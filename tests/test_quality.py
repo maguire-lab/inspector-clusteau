@@ -165,32 +165,32 @@ class TestContextNearEdge:
 
 class TestAmrCaveats:
     def test_gain_doubtful_when_relatives_are_fragmented(self):
-        [v] = verdicts({"newgene"}, {"R1": {}}, 1, {"R1": "900 contigs > 500"})
+        [v] = verdicts({"newgene"}, {"R1": {}}, {"R1": "900 contigs > 500"})
         assert v.verdict == "query_unique"
         assert not v.confident
         assert "fragmented" in v.caveat
 
     def test_gain_is_firm_when_those_relatives_are_good(self):
-        [v] = verdicts({"newgene"}, {"R1": {}}, 1, {"R1": ""})
+        [v] = verdicts({"newgene"}, {"R1": {}}, {"R1": ""})
         assert v.confident
 
     def test_loss_is_doubtful_when_the_query_is_fragmented(self):
         # One relative of two carries it, so this is relative_only rather
         # than the universal-in-relatives verdict.
-        [v] = verdicts(set(), {"R1": {"tet(A)": "1"}, "R2": {}}, 2, {},
+        [v] = verdicts(set(), {"R1": {"tet(A)": "1"}, "R2": {}}, {},
                        "N50 3,000 < 25,000")
         assert v.verdict == "relative_only"
         assert not v.confident
         assert "N50" in v.caveat
 
     def test_absent_from_the_query_is_doubtful_too(self):
-        [v] = verdicts(set(), {"R1": {"tet(A)": "1"}}, 1, {},
+        [v] = verdicts(set(), {"R1": {"tet(A)": "1"}}, {},
                        "N50 3,000 < 25,000")
         assert v.verdict == "absent_from_query_universal_in_relatives"
         assert not v.confident
 
     def test_shared_gene_is_firm_however_poor_the_assemblies(self):
-        [v] = verdicts({"tet(A)"}, {"R1": {"tet(A)": "1"}}, 1,
+        [v] = verdicts({"tet(A)"}, {"R1": {"tet(A)": "1"}},
                        {"R1": "900 contigs > 500"}, "N50 1,000 < 25,000")
         assert v.verdict == "shared_all"
         assert v.confident

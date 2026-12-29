@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import random
-
 import pytest
 
-from inspector_clusteau import rng
 from inspector_clusteau.analysis import (
     best_clusters,
     group_by_cluster,
@@ -72,28 +69,25 @@ class TestRepresentatives:
 
     def test_random_strategy_is_stable_for_one_seed(self):
         by_cluster = {f"c{i}": [iso(f"c{i}", f"T{i}")] for i in range(20)}
-        picked = []
-        for _ in range(2):
-            rng.use(7)
-            picked.append([r.asm_acc for r in pick_representatives(
-                by_cluster, limit=5, strategy="random")[0]])
+        picked = [[r.asm_acc for r in pick_representatives(
+            by_cluster, limit=5, strategy="random", seed=7)[0]]
+            for _ in range(2)]
         assert picked[0] == picked[1]
 
     def test_another_seed_picks_another_sample(self):
         by_cluster = {f"c{i}": [iso(f"c{i}", f"T{i}")] for i in range(40)}
-        picked = []
-        for seed in (1, 2):
-            rng.use(seed)
-            picked.append([r.asm_acc for r in pick_representatives(
-                by_cluster, limit=5, strategy="random")[0]])
+        picked = [[r.asm_acc for r in pick_representatives(
+            by_cluster, limit=5, strategy="random", seed=seed)[0]]
+            for seed in (1, 2)]
         assert picked[0] != picked[1]
 
-    def test_caller_can_pass_its_own_generator(self):
-        by_cluster = {f"c{i}": [iso(f"c{i}", f"T{i}")] for i in range(20)}
-        first, second = (pick_representatives(
-            by_cluster, limit=5, strategy="random",
-            draw=random.Random(3))[0] for _ in range(2))
-        assert [r.asm_acc for r in first] == [r.asm_acc for r in second]
+    def test_largest_strategy_ignores_the_seed(self):
+        by_cluster = {f"c{i}": [iso(f"c{i}", f"T{i}")] * (i + 1)
+                      for i in range(20)}
+        first, second = ([r.asm_acc for r in pick_representatives(
+            by_cluster, limit=5, strategy="largest", seed=seed)[0]]
+            for seed in (1, 2))
+        assert first == second
 
     def test_empty_group_does_not_divide_by_zero(self):
         _, coverage = pick_representatives({}, limit=5)
@@ -157,7 +151,7 @@ class TestGeneContent:
             "T1": {"shared_all": "", "shared_some": "", "everywhere": ""},
             "T2": {"shared_all": "", "everywhere": "", "sometimes": ""},
         }
-        got = {v.symbol: v.verdict for v in verdicts(query, relatives, 2)}
+        got = {v.symbol: v.verdict for v in verdicts(query, relatives)}
         assert got == {
             "shared_all": "shared_all",
             "shared_some": "shared_some",
@@ -167,7 +161,7 @@ class TestGeneContent:
         }
 
     def test_no_relatives_means_query_genes_are_unique(self):
-        got = {v.symbol: v.verdict for v in verdicts({"a"}, {}, 0)}
+        got = {v.symbol: v.verdict for v in verdicts({"a"}, {})}
         assert got == {"a": "query_unique"}
 
 

@@ -1,9 +1,10 @@
 """Mobile-element context for AMR genes, using the proMGE recombinase HMMs.
 
 Per genome: call genes with Prodigal, search the proteins against the
-recombinase profiles with HMMER, decide which contigs look like plasmids,
-then record what sits next to each AMR gene. Comparing that between the
-query and its relatives is what says whether a gene has moved.
+recombinase profiles with HMMER, type each hit from the context markers
+around it, decide which contigs look like plasmids, then record what sits
+next to each AMR gene. Comparing that between the query and its relatives
+is what says whether a gene has moved.
 
 Both tools run in-process, through pyrodigal and pyhmmer. They are the same
 Prodigal 2.6.3 and HMMER and were checked to agree with the binaries (see
@@ -46,7 +47,7 @@ import re
 import tarfile
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import cast
 
@@ -54,10 +55,11 @@ import pyhmmer
 import pyrodigal
 import requests
 
-from inspector_clusteau import artifacts
+from inspector_clusteau import artifacts, fasta
 from inspector_clusteau.errors import ExternalToolError
 from inspector_clusteau.fetch import download
 from inspector_clusteau.models import (
+    QUERY,
     AmrElement,
     GenomeMge,
     Marker,
@@ -134,70 +136,35 @@ PFAM_MARKERS: dict[str, tuple[str, str]] = {
     "PF07916": ("TraG_N", "conjugation"),
 }
 
+#: Which element type each kind of context marker argues for.
+MARKER_TYPES: dict[str, str] = {
+    "phage": "Phage",
+    "conjugation": "Conjugative_element",
+}
+
+#: How far a context marker may sit from a recombinase and still speak for
+#: it. Kept separate from DEFAULT_WINDOW, which is about AMR genes: this
+#: one is about how far apart the parts of one element lie, and a prophage
+#: or an ICE runs to tens of kilobases.
+MARKER_WINDOW = 25_000
+
 #: The profile name inside IntegronFinder's HMM.
 INTI_PROFILE = "intI_Cterm"
 
-#: How specific a claim each subfamily makes, for deciding between two
-#: profiles that hit the same protein.
-#:
-#: Score alone is the wrong tie-break. `Phage_integrase` is the catalytic
-#: domain every tyrosine recombinase carries, so it hits an integron
-#: integrase harder than the integron-specific `intI_Cterm`: bit score 221
-#: against 80 on the same protein in testing. Taking the better score
-#: reported every integron integrase as an unidentified tyrosine
-#: recombinase, which is what the first run of this did -- 497 `tyr_rec`
-#: hits and not one `intI`.
-#:
-#: A more specific model therefore wins on a lower score, and score only
-#: separates models of equal specificity.
-SUBFAMILY_SPECIFICITY: dict[str, int] = {
-    # Names one element type on its own.
-    "intI": 2,
-    # The catalytic domain alone, shared across element types.
-    "tyr_rec": 0,
-}
-
-#: What a subfamily not in the table above counts as: a family-level call,
-#: more specific than a bare domain and less than an element-defining one.
-DEFAULT_SPECIFICITY = 1
-
-#: Subfamilies whose element is an insertion sequence or a transposon.
-#: These get the narrow window and the flanking rule below.
-IS_TN_SUBFAMILIES = frozenset({"dde_tnp", "huh_y1", "huh_y2", "ser_tn"})
-
-#: How far from an AMR gene each kind of recombinase still counts as its
-#: context. One window cannot serve every element: an IS is 0.7-2.5 kb and
-#: an ICE 20-100+ kb, two orders of magnitude apart.
-#:
-#: Swept per subfamily group over 909 AMR genes in 45 closed genomes
-#: (validation/, V9), scored against real plasmid carriage:
-#:
-#:     group          best window   sens    spec    PPV
-#:     IS_Tn                8 kb   0.830   0.777   0.626
-#:     intI                60 kb   0.507   0.955   0.836
-#:     ser_ce              60 kb   0.656   0.903   0.752
-#:     tyr_rec             60 kb   0.638   0.662   0.459
-#:
-#: `intI` and `ser_ce` tolerate a wide window almost for free -- integron
-#: specificity holds at 0.955 from 1 kb to 60 kb, because intI occurs in
-#: nothing but integrons -- while IS_Tn pays for every extra kilobase.
-#:
-#: IS_Tn is set to 8 kb rather than its nominal best of 20 kb: the two
-#: score J +0.607 and +0.610, and 8 kb carries 6.5 points more precision.
-#: The wide optimum is also an artefact worth distrusting -- plasmids are
-#: IS-dense, so a wide window detects "IS-rich region" rather than "this
-#: IS carries this gene".
-#:
-#: `tyr_rec` keeps the 25 kb default rather than its nominal 60 kb: its
-#: PPV never passes 0.46 at any width, so buying sensitivity there buys
-#: mostly noise. Its type is resolved from context markers instead.
-SUBFAMILY_WINDOWS: dict[str, int] = {
-    "dde_tnp": 8_000,
-    "huh_y1": 8_000,
-    "huh_y2": 8_000,
-    "ser_tn": 8_000,
-    "intI": 60_000,
-    "ser_ce": 60_000,
+#: Profile name inside each HMM -> the subfamily its hits are reported as.
+#: A profile missing from here is reported under its own name, which is
+#: how a gap in this map shows up in the output.
+PROFILE_SUBFAMILY: dict[str, str] = {
+    # proMGE's own six.
+    "huh_y1": "huh_y1",
+    "huh_y2": "huh_y2",
+    "c1_n1ser": "ser_tn",
+    "c2_n1ser": "ser_ce",
+    "c3_n1ser": "ser_lsr",
+    "Casposons": "cas1",
+    # Added here, not from proMGE: see INTI_URL and PFAM_ENZYMES.
+    INTI_PROFILE: "intI",
+    **dict(PFAM_ENZYMES.values()),
 }
 
 #: Profiles that find elements well but say little about whether a given
@@ -212,117 +179,19 @@ SUBFAMILY_WINDOWS: dict[str, int] = {
 #: kept for what it is good at and withheld from what it is not.
 CONTEXT_EXCLUDED = frozenset({"rve"})
 
-#: How far a context marker may sit from a recombinase and still speak for
-#: it. Kept separate from DEFAULT_WINDOW, which is about AMR genes: this
-#: one is about how far apart the parts of one element lie, and a prophage
-#: or an ICE runs to tens of kilobases.
-MARKER_WINDOW = 25_000
-
-#: Reported when a recombinase has no context marker in range. It is not
-#: a failure: it says the element is real and its type is unestablished,
-#: which is more honest than naming the subfamily's usual type.
 #: Reporting threshold for the profile search, as `hmmsearch -E` takes it.
 #: Hits are then filtered on each profile's own gathering cutoff, so this
 #: only bounds what the search bothers to report.
 MAX_EVALUE = 1e-3
 
+#: The element type of a recombinase with no context marker in range. It
+#: is not a failure: it says the element is real and its type is
+#: unestablished, which is more honest than naming the subfamily's usual
+#: type.
 UNRESOLVED = "Unresolved"
 
-#: Profile name inside each HMM -> (proMGE subfamily, MGE class).
-#: The classes follow proMGE's own vocabulary. proMGE resolves the ambiguous
-#: subfamilies by also looking for phage structural genes and conjugation
-#: machinery nearby; that second step is not reproduced here, so a class is
-#: the recombinase's usual element type, not a finished MGE call.
-SUBFAMILIES: dict[str, tuple[str, str]] = {
-    "huh_y1": ("huh_y1", "IS_Tn"),
-    "huh_y2": ("huh_y2", "IS_Tn"),
-    "c1_n1ser": ("ser_tn", "IS_Tn"),
-    "c2_n1ser": ("ser_ce", UNRESOLVED),
-    "c3_n1ser": ("ser_lsr", UNRESOLVED),
-    "Casposons": ("cas1", "Casposon"),
-    # Added here, not from proMGE: see PFAM_ENZYMES and INTI_URL.
-    INTI_PROFILE: ("intI", "Integron"),
-    **{name: (subfamily, "IS_Tn") for name, subfamily
-       in PFAM_ENZYMES.values() if subfamily != "tyr_rec"},
-    "Phage_integrase": ("tyr_rec", UNRESOLVED),
-}
-
-#: The MGE types proMGE associates with each recombinase subfamily.
-#:
-#: Some subfamilies serve more than one type, and proMGE tells those apart
-#: by what sits beside the recombinase: phage from phage-like by whether
-#: phage structural genes are in the neighbourhood, conjugative elements
-#: from mobility islands by whether conjugation machinery is. This tool
-#: looks for neither, so where proMGE would decide it reports both
-#: possibilities rather than picking one. `mge_class` keeps the first,
-#: which is what comparisons between genomes are made on.
-SUBFAMILY_TYPES: dict[str, tuple[str, ...]] = {
-    "huh_y1": ("IS_Tn",),
-    "huh_y2": ("IS_Tn",),
-    "ser_tn": ("IS_Tn",),
-    "ser_ce": ("Conjugative_element", "Mobility_island"),
-    "ser_lsr": ("Phage", "Phage_like"),
-    "cas1": ("Casposon",),
-    #: A DDE transposase is the enzyme of an insertion sequence or a Tn3
-    #: family transposon, and of nothing else, so the enzyme settles the
-    #: type here without needing context.
-    "dde_tnp": ("IS_Tn",),
-    #: An intI model is integron-specific by construction: it is the
-    #: C-terminal motif that distinguishes integron integrases from the
-    #: tyrosine recombinases they otherwise resemble.
-    "intI": ("Integron",),
-    #: Tyrosine recombinases serve nearly every element class there is,
-    #: so the catalytic domain alone settles nothing. These are the
-    #: hits that most need context markers to be typed.
-    "tyr_rec": ("Phage", "Integron", "Conjugative_element", "Mobility_island"),
-}
-
-#: Which element type each kind of context marker argues for.
-MARKER_TYPES: dict[str, str] = {
-    "phage": "Phage",
-    "conjugation": "Conjugative_element",
-}
-
-#: Subfamilies whose element type the enzyme itself settles: exactly those
-#: associated with a single type. A DDE transposase belongs to an IS or a
-#: Tn and to nothing else, and an intI defines an integron, so for these
-#: the enzyme is the answer and context adds nothing.
-#:
-#: The rest -- `ser_ce`, `ser_lsr`, `tyr_rec` -- serve several element
-#: types, and those are the ones typed from context. Measured over 16
-#: closed genomes (validation/, V2), reading their type off the subfamily
-#: was corroborated for only 10 of 42 `ser_ce` hits and 1 of 8 `ser_lsr`,
-#: which is why it is no longer done.
-SETTLED_BY_ENZYME = frozenset(
-    subfamily for subfamily, types in SUBFAMILY_TYPES.items()
-    if len(types) == 1)
-
-#: proMGE's category for recombinases that do a job for the host rather
-#: than move an element: "Recombinase subfamily protein (Xer-like)
-#: associated with host cellular function". These are not mobile-element
-#: evidence, so hits assigned to it are dropped rather than reported.
-CELLULAR = "Cellular"
-
-
-def mge_types(subfamily: str) -> tuple[str, ...]:
-    """The MGE types proMGE associates with a recombinase subfamily."""
-    return SUBFAMILY_TYPES.get(subfamily, ())
-
-
-def is_cellular(subfamily: str) -> bool:
-    """Whether this subfamily is a host function rather than an element."""
-    types = mge_types(subfamily)
-    return bool(types) and all(t == CELLULAR for t in types)
-
-#: Relaxases and conjugative-element recombinases are the mobility genes a
-#: plasmid is expected to carry; a transposase says nothing about replicon.
-_PLASMID_MARKERS = frozenset({"huh_y1", "huh_y2", "ser_ce"})
-
-#: A replicon longer than this is not treated as a candidate plasmid. Well
-#: above the usual range, so it excludes only chromosomes.
-MAX_PLASMID_BP = 1_000_000
-
-#: How far from an AMR gene a recombinase still counts as its context.
+#: How far from an AMR gene a recombinase still counts as its context,
+#: for a subfamily with no window of its own (see SUBFAMILIES).
 #:
 #: Swept over 909 AMR genes in 45 closed genomes, scored against whether
 #: the gene is really plasmid-borne (validation/, V5):
@@ -343,32 +212,135 @@ MAX_PLASMID_BP = 1_000_000
 #: 25 kb that figure is 8%.
 DEFAULT_WINDOW = 25_000
 
+
+@dataclass(frozen=True)
+class Subfamily:
+    """Everything the calling rules know about one recombinase subfamily."""
+
+    #: How the report names the enzyme.
+    enzyme: str
+    #: The element types proMGE associates with the subfamily. Exactly one
+    #: means the enzyme settles the type. Several means proMGE tells them
+    #: apart by what sits beside the recombinase, and so does `classify`.
+    types: tuple[str, ...]
+    #: How far from an AMR gene a hit still counts as that gene's context.
+    window: int = DEFAULT_WINDOW
+    #: How specific a claim a hit makes, for choosing between two profiles
+    #: that hit one protein. 1 is a family-level call.
+    specificity: int = 1
+    #: A mobility gene a plasmid is expected to carry: a relaxase or a
+    #: conjugative-element recombinase. A transposase says nothing about
+    #: the replicon it sits on.
+    marks_plasmid: bool = False
+
+    @property
+    def settled(self) -> bool:
+        """Whether the enzyme alone names the element type."""
+        return len(self.types) == 1
+
+    @property
+    def is_tn(self) -> bool:
+        """An insertion sequence or transposon enzyme, and nothing else."""
+        return self.types == ("IS_Tn",)
+
+
+#: The subfamilies hits are reported as, and the rules each one follows.
+#:
+#: Types. `ser_ce`, `ser_lsr` and `tyr_rec` serve several element types
+#: and are typed from context markers. Measured over 16 closed genomes
+#: (validation/, V2), reading their type off the subfamily was
+#: corroborated for only 10 of 42 `ser_ce` hits and 1 of 8 `ser_lsr`,
+#: which is why it is not done. For the rest the enzyme is the answer: a
+#: DDE transposase belongs to an IS or a Tn and to nothing else, and
+#: `intI` is integron-specific by construction, being the C-terminal
+#: motif that distinguishes integron integrases from the tyrosine
+#: recombinases they otherwise resemble.
+#:
+#: Windows. One window cannot serve every element: an IS is 0.7-2.5 kb
+#: and an ICE 20-100+ kb, two orders of magnitude apart. Swept per
+#: subfamily group over 909 AMR genes in 45 closed genomes (validation/,
+#: V9), scored against real plasmid carriage:
+#:
+#:     group          best window   sens    spec    PPV
+#:     IS_Tn                8 kb   0.830   0.777   0.626
+#:     intI                60 kb   0.507   0.955   0.836
+#:     ser_ce              60 kb   0.656   0.903   0.752
+#:     tyr_rec             60 kb   0.638   0.662   0.459
+#:
+#: `intI` and `ser_ce` tolerate a wide window almost for free -- integron
+#: specificity holds at 0.955 from 1 kb to 60 kb, because intI occurs in
+#: nothing but integrons -- while IS_Tn pays for every extra kilobase.
+#: IS_Tn is set to 8 kb rather than its nominal best of 20 kb: the two
+#: score J +0.607 and +0.610, and 8 kb carries 6.5 points more precision.
+#: The wide optimum is also an artefact worth distrusting -- plasmids are
+#: IS-dense, so a wide window detects "IS-rich region" rather than "this
+#: IS carries this gene". `tyr_rec` keeps the 25 kb default rather than
+#: its nominal 60 kb: its PPV never passes 0.46 at any width, so buying
+#: sensitivity there buys mostly noise.
+#:
+#: Specificity. Score alone is the wrong tie-break between two profiles
+#: on one protein. `Phage_integrase` is the catalytic domain every
+#: tyrosine recombinase carries, so it hits an integron integrase harder
+#: than the integron-specific `intI_Cterm`: bit score 221 against 80 on
+#: the same protein in testing. Taking the better score reported every
+#: integron integrase as an unidentified tyrosine recombinase -- 497
+#: `tyr_rec` hits and not one `intI`. So `intI`, which names one element
+#: type on its own, outranks a family-level call, and the bare `tyr_rec`
+#: domain ranks below one; score only separates equals.
+SUBFAMILIES: dict[str, Subfamily] = {
+    "huh_y1": Subfamily("HUH relaxase/transposase", ("IS_Tn",),
+                        window=8_000, marks_plasmid=True),
+    "huh_y2": Subfamily("HUH relaxase/transposase", ("IS_Tn",),
+                        window=8_000, marks_plasmid=True),
+    "ser_tn": Subfamily("serine recombinase", ("IS_Tn",), window=8_000),
+    "dde_tnp": Subfamily("DDE transposase", ("IS_Tn",), window=8_000),
+    "ser_ce": Subfamily("serine recombinase",
+                        ("Conjugative_element", "Mobility_island"),
+                        window=60_000, marks_plasmid=True),
+    "ser_lsr": Subfamily("serine recombinase (large)",
+                         ("Phage", "Phage_like")),
+    "cas1": Subfamily("cas1", ("Casposon",)),
+    "intI": Subfamily("integron integrase", ("Integron",),
+                      window=60_000, specificity=2),
+    "tyr_rec": Subfamily("tyrosine recombinase",
+                         ("Phage", "Integron", "Conjugative_element",
+                          "Mobility_island"),
+                         specificity=0),
+}
+
+
+def rules_for(name: str) -> Subfamily:
+    """The rules for a subfamily; one not in the table claims nothing."""
+    return SUBFAMILIES.get(name) or Subfamily(enzyme="recombinase", types=())
+
+
+#: A replicon longer than this is not treated as a candidate plasmid. Well
+#: above the usual range, so it excludes only chromosomes.
+MAX_PLASMID_BP = 1_000_000
+
 _PRODIGAL_COORDS = re.compile(r"^(\S+)\s+#\s+(\d+)\s+#\s+(\d+)\s+#\s+(-?1)")
 #: The sequence half of Prodigal's `ID=<sequence>_<gene>` attribute.
 _ID_SERIAL = re.compile(r"ID=\d+_")
 
 
+@dataclass(frozen=True)
 class Profiles:
-    """The HMM profiles to search with, and the cutoff each one carries.
+    """The HMM profiles to search with, and the cutoff each one carries."""
 
-    `paths` are the profile files as their publishers wrote them, one or
-    more profiles each. They are never concatenated: pyhmmer reads each
-    file in turn, so line endings and trailing newlines inside other
-    people's files cannot combine into something a parser rejects.
-
-    `markers` names the profiles that are context markers rather than
-    recombinases; a hit on one is evidence about an element's type, not a
-    mobility gene in its own right. `digest` identifies the whole set and
-    goes into the search cache key, so adding a profile invalidates earlier
-    results.
-    """
-
-    def __init__(self, paths: Iterable[Path], cutoffs: Mapping[str, float],
-                 markers: Iterable[str] = (), digest: str = "") -> None:
-        self.paths = tuple(paths)
-        self.cutoffs = dict(cutoffs)
-        self.markers = frozenset(markers)
-        self.digest = digest
+    #: The profile files as their publishers wrote them, one or more
+    #: profiles each. They are never concatenated: pyhmmer reads each file
+    #: in turn, so line endings and trailing newlines inside other people's
+    #: files cannot combine into something a parser rejects.
+    paths: tuple[Path, ...]
+    #: Profile name -> the gathering score a hit has to clear.
+    cutoffs: Mapping[str, float]
+    #: Profile name -> kind, for the profiles that are context markers
+    #: rather than recombinases. A hit on one is evidence about an
+    #: element's type, not a mobility gene in its own right.
+    markers: Mapping[str, str]
+    #: Identifies the whole set. Part of the search's cache key, so adding
+    #: a profile invalidates earlier results.
+    digest: str
 
     def load(self) -> list[pyhmmer.plan7.HMM]:
         """Read every profile, as objects the caller alone owns.
@@ -377,11 +349,15 @@ class Profiles:
         the same profiles to two searches would share state across threads.
         Parsing all of them costs about 20 ms.
         """
-        found: list[pyhmmer.plan7.HMM] = []
-        for path in self.paths:
-            with pyhmmer.plan7.HMMFile(path) as handle:
-                found.extend(handle)
-        return found
+        return _load(self.paths)
+
+
+def _load(paths: Iterable[Path]) -> list[pyhmmer.plan7.HMM]:
+    found: list[pyhmmer.plan7.HMM] = []
+    for path in paths:
+        with pyhmmer.plan7.HMMFile(path) as handle:
+            found.extend(handle)
+    return found
 
 
 def _profile_name(hmm: pyhmmer.plan7.HMM) -> str:
@@ -516,10 +492,9 @@ def profiles(session: requests.Session, cache: Path) -> Profiles:
         fingerprint.update(f"{len(path.name)}:{path.name}".encode())
         fingerprint.update(hashlib.sha256(path.read_bytes()).digest())
 
-    found = Profiles(paths, {}, (), fingerprint.hexdigest()[:16])
     scores: dict[str, float] = {}
     bare: list[str] = []
-    for hmm in found.load():
+    for hmm in _load(paths):
         name = _profile_name(hmm)
         gathering = hmm.cutoffs.gathering1
         if hmm.cutoffs.gathering_available() and gathering is not None:
@@ -535,44 +510,29 @@ def profiles(session: requests.Session, cache: Path) -> Profiles:
             f"{len(bare)} HMM profile(s) under {home} carry no gathering "
             f"threshold ({', '.join(sorted(bare))}); not using them")
 
-    unknown = set(scores) - set(SUBFAMILIES) - {
-        name for name, _ in PFAM_MARKERS.values()}
+    markers = {name: kind for name, kind in PFAM_MARKERS.values()
+               if name in scores}
+    unknown = set(scores) - set(PROFILE_SUBFAMILY) - set(markers)
     if unknown:
         log.warning("mge: profiles not in the known subfamily map: %s",
                     ", ".join(sorted(unknown)))
-    markers = {name for name, _ in PFAM_MARKERS.values()} & set(scores)
     log.info("mge: %d recombinase/transposase profiles and %d context "
              "markers", len(scores) - len(markers), len(markers))
-    return Profiles(paths, scores, markers, found.digest)
+    return Profiles(tuple(paths), scores, markers,
+                    fingerprint.hexdigest()[:16])
 
 
-def _sequences(fasta: Path) -> list[tuple[str, str]]:
-    """(contig, sequence) per record, in the order the file gives them.
-
-    The contig is the defline's first token, which is what Prodigal uses to
-    name a protein and what AMRFinderPlus reports, so the two agree.
-    """
-    found: list[tuple[str, str]] = []
-    name, chunks = "", []  # type: str, list[str]
-    opener = gzip.open if fasta.suffix == ".gz" else open
-    with opener(fasta, "rt") as handle:  # type: ignore[operator]
-        for line in handle:
-            if line.startswith(">"):
-                if name:
-                    found.append((name, "".join(chunks)))
-                name, chunks = line[1:].strip().split(" ", 1)[0], []
-            else:
-                chunks.append(line.strip())
-    if name:
-        found.append((name, "".join(chunks)))
-    return found
+def _sequences(assembly: Path) -> list[tuple[str, str]]:
+    """(contig, sequence) per record, in the order the file gives them."""
+    return [(fasta.contig_name(defline), sequence)
+            for defline, sequence in fasta.records(assembly) if defline]
 
 
-def _translate(fasta: Path, dest: Path) -> None:
+def _translate(assembly: Path, dest: Path) -> None:
     """Call genes on every contig and write Prodigal's protein FASTA."""
-    records = _sequences(fasta)
+    records = _sequences(assembly)
     if not records:
-        raise ExternalToolError(f"{fasta} holds no sequence to translate")
+        raise ExternalToolError(f"{assembly} holds no sequence to translate")
     finder = pyrodigal.GeneFinder()
     try:
         # Trained on the whole assembly, as `prodigal` is when handed one
@@ -582,8 +542,8 @@ def _translate(fasta: Path, dest: Path) -> None:
     except ValueError as exc:
         # Prodigal needs 20 kb to train. Plasmid-only or tiny inputs hit
         # this, and the message names the real problem.
-        raise ExternalToolError(f"cannot call genes in {fasta.name}: {exc}"
-                                ) from exc
+        raise ExternalToolError(
+            f"cannot call genes in {assembly.name}: {exc}") from exc
     with dest.open("w") as handle:
         for index, (name, seq) in enumerate(records, start=1):
             block = io.StringIO()
@@ -597,8 +557,8 @@ def _translate(fasta: Path, dest: Path) -> None:
             handle.write(_ID_SERIAL.sub(f"ID={index}_", block.getvalue()))
 
 
-def call_proteins(fasta: Path, workdir: Path,
-                  cache: Path | None = None) -> Path:
+def call_proteins(assembly: Path, workdir: Path,
+                  store: artifacts.Store | None = None) -> Path:
     """Translate an assembly's genes with pyrodigal.
 
     pyrodigal is Prodigal 2.6.3 as a library, and agrees with the binary:
@@ -607,23 +567,22 @@ def call_proteins(fasta: Path, workdir: Path,
     and only in `gc_cont`, by one part in a thousand. It is about three
     times quicker (16.4 s against 52.0 s for those 16).
 
-    With `cache`, a genome already translated by the same pyrodigal is read
+    With `store`, a genome already translated by the same pyrodigal is read
     back.
     """
-    workdir.mkdir(parents=True, exist_ok=True)
-
     def produce(dest: Path) -> None:
-        _translate(fasta, dest)
+        _translate(assembly, dest)
 
-    if cache is None:
-        faa = workdir / f"{fasta.name}.faa"
+    if store is None:
+        workdir.mkdir(parents=True, exist_ok=True)
+        faa = workdir / f"{assembly.name}.faa"
         produce(faa)
         return faa
-    return artifacts.cached_run(
-        cache, "prodigal",
-        artifacts.key([artifacts.digest(fasta),
+    return store.run(
+        "prodigal",
+        artifacts.key([artifacts.digest(assembly),
                        f"pyrodigal {pyrodigal.__version__}"]),
-        ".faa", produce, what=fasta.name)
+        ".faa", produce, what=assembly.name)
 
 
 def _proteins(faa: Path) -> dict[str, tuple[str, int, int]]:
@@ -672,13 +631,14 @@ def _hmmsearch(faa: Path, prof: Profiles, dest: Path, threads: int) -> None:
 
 
 def search(faa: Path, prof: Profiles, workdir: Path,
-           cache: Path | None = None, threads: int = 2
+           store: artifacts.Store | None = None, threads: int = 2
            ) -> tuple[list[Recombinase], list[Marker]]:
     """Profile hits over the gathering cutoff each profile carries.
 
     Returns the recombinases and transposases, and separately the context
     markers, which are not mobility genes but say what kind of element the
-    mobility genes belong to.
+    mobility genes belong to. The recombinases come back untyped: deciding
+    the element each belongs to is `classify`'s job.
 
     The cutoff is applied to the full-sequence score. proMGE publishes no
     thresholds, but every profile stores a GA line whose sequence and
@@ -688,12 +648,13 @@ def search(faa: Path, prof: Profiles, workdir: Path,
     def produce(dest: Path) -> None:
         _hmmsearch(faa, prof, dest, threads)
 
-    if cache is None:
+    if store is None:
+        workdir.mkdir(parents=True, exist_ok=True)
         table = workdir / f"{faa.stem}.tbl"
         produce(table)
     else:
-        table = artifacts.cached_run(
-            cache, "hmmsearch",
+        table = store.run(
+            "hmmsearch",
             # The profile set is part of the answer, so its checksum is
             # part of the key: adding a profile means a new search.
             artifacts.key([artifacts.digest(faa),
@@ -701,8 +662,10 @@ def search(faa: Path, prof: Profiles, workdir: Path,
                            HMM_MD5, prof.digest]),
             ".tbl", produce, what=faa.name)
 
+    def rank(hit: Recombinase) -> tuple[int, float]:
+        return rules_for(hit.subfamily).specificity, hit.score
+
     coords = _proteins(faa)
-    kinds = {name: kind for name, kind in PFAM_MARKERS.values()}
     hits: dict[str, Recombinase] = {}
     markers: dict[str, Marker] = {}
     for line in table.read_text().splitlines():
@@ -720,26 +683,17 @@ def search(faa: Path, prof: Profiles, workdir: Path,
             if current is None or current.score < score:
                 markers[protein] = Marker(
                     protein=protein, contig=contig, start=start, stop=stop,
-                    model=model, kind=kinds.get(model, ""), score=score)
+                    model=model, kind=prof.markers[model], score=score)
             continue
-        subfamily, mge_class = SUBFAMILIES.get(model, (model, "Unclassified"))
-        if is_cellular(subfamily):
-            # A host recombinase, not an element: proMGE classes these
-            # apart from MGEs and they are no evidence of mobility.
-            continue
+        hit = Recombinase(
+            protein=protein, contig=contig, start=start, stop=stop,
+            model=model, subfamily=PROFILE_SUBFAMILY.get(model, model),
+            mge_class=UNRESOLVED, score=score)
         # One protein can clear more than one profile. Keep the most
         # specific call, and the best score among equally specific ones.
-        rank = (SUBFAMILY_SPECIFICITY.get(subfamily, DEFAULT_SPECIFICITY),
-                score)
         kept = hits.get(protein)
-        if kept is not None and (
-                SUBFAMILY_SPECIFICITY.get(kept.subfamily,
-                                          DEFAULT_SPECIFICITY),
-                kept.score) >= rank:
-            continue
-        hits[protein] = Recombinase(
-            protein=protein, contig=contig, start=start, stop=stop,
-            model=model, subfamily=subfamily, mge_class=mge_class, score=score)
+        if kept is None or rank(hit) > rank(kept):
+            hits[protein] = hit
     return (sorted(hits.values(), key=lambda h: (h.contig, h.start)),
             sorted(markers.values(), key=lambda m: (m.contig, m.start)))
 
@@ -748,10 +702,10 @@ def classify(hits: Sequence[Recombinase], markers: Sequence[Marker],
              window: int = MARKER_WINDOW) -> list[Recombinase]:
     """Decide each recombinase's element type from what sits beside it.
 
-    Replaces reading the type off the subfamily, which V2 measured as the
-    weakest claim the tool made: of 42 `ser_ce` hits, which that map calls
-    conjugative elements, 10 had conjugation machinery nearby and 3 had
-    phage structural genes instead.
+    The one place an element type is decided. The type is not read off
+    the subfamily, which V2 measured as the weakest claim the tool made: of
+    42 `ser_ce` hits, usually conjugative elements, 10 had conjugation
+    machinery nearby and 3 had phage structural genes instead.
 
     Three outcomes. Where the enzyme settles the type (a DDE transposase is
     an IS or a Tn, an intI is an integron) it is kept. Where markers are in
@@ -769,13 +723,10 @@ def classify(hits: Sequence[Recombinase], markers: Sequence[Marker],
 
     typed = []
     for hit in hits:
-        if hit.subfamily in SETTLED_BY_ENZYME:
-            # Derived here rather than taken from the hit, so this
-            # function is the one place an element type is decided.
-            settled = mge_types(hit.subfamily)
-            typed.append(replace(hit, basis="enzyme class",
-                                 mge_class=settled[0] if settled
-                                 else hit.mge_class))
+        rules = rules_for(hit.subfamily)
+        if rules.settled:
+            typed.append(replace(hit, mge_class=rules.types[0],
+                                 basis="enzyme class"))
             continue
         near = Counter(
             marker.kind for marker in by_contig.get(hit.contig, ())
@@ -796,26 +747,13 @@ def classify(hits: Sequence[Recombinase], markers: Sequence[Marker],
     return typed
 
 
-def _contigs(fasta: Path) -> dict[str, tuple[int, str]]:
+def _contigs(assembly: Path) -> dict[str, tuple[int, str]]:
     """Contig -> (length, defline), reading the FASTA once."""
-    found: dict[str, tuple[int, str]] = {}
-    name, defline, length = "", "", 0
-    opener = gzip.open if fasta.suffix == ".gz" else open
-    with opener(fasta, "rt") as handle:  # type: ignore[operator]
-        for line in handle:
-            if line.startswith(">"):
-                if name:
-                    found[name] = (length, defline)
-                defline = line[1:].strip()
-                name, length = defline.split(" ", 1)[0], 0
-            else:
-                length += len(line.strip())
-    if name:
-        found[name] = (length, defline)
-    return found
+    return {fasta.contig_name(defline): (len(sequence), defline)
+            for defline, sequence in fasta.records(assembly) if defline}
 
 
-def replicons(fasta: Path,
+def replicons(assembly: Path,
               recombinases: Sequence[Recombinase]) -> dict[str, Replicon]:
     """Decide what each contig is.
 
@@ -827,9 +765,9 @@ def replicons(fasta: Path,
     independent second opinion. Everything else on a draft is unplaced.
     """
     mobility = {h.contig for h in recombinases
-                if h.subfamily in _PLASMID_MARKERS}
+                if rules_for(h.subfamily).marks_plasmid}
     found = {}
-    for name, (length, defline) in _contigs(fasta).items():
+    for name, (length, defline) in _contigs(assembly).items():
         lowered = defline.lower()
         if "plasmid" in lowered:
             kind, basis = "plasmid", "defline"
@@ -840,7 +778,7 @@ def replicons(fasta: Path,
             kind, basis = "chromosome", "length"
         elif "complete genome" in lowered or "chromosome" in lowered:
             kind, basis = "chromosome", "defline"
-        elif name in mobility and length <= MAX_PLASMID_BP:
+        elif name in mobility:
             kind, basis = "plasmid-like", "mobility gene"
         else:
             kind, basis = "unplaced", ""
@@ -848,8 +786,9 @@ def replicons(fasta: Path,
     return found
 
 
-def annotate(accession: str, fasta: Path, prof: Profiles, workdir: Path,
-             cache: Path | None = None, *, threads: int = 2) -> GenomeMge:
+def annotate(accession: str, assembly: Path, prof: Profiles, workdir: Path,
+             store: artifacts.Store | None = None, *,
+             threads: int = 2) -> GenomeMge:
     """Call genes, find recombinases and classify contigs for one assembly.
 
     `threads` is what the profile search may use. Gene calling is single
@@ -857,10 +796,10 @@ def annotate(accession: str, fasta: Path, prof: Profiles, workdir: Path,
     one pass over the whole assembly and dominates, so on a 628-contig
     draft eight threads saved nothing measurable (1.58 s against 1.61 s).
     """
-    faa = call_proteins(fasta, workdir, cache)
-    hits, markers = search(faa, prof, workdir, cache, threads=threads)
+    faa = call_proteins(assembly, workdir, store)
+    hits, markers = search(faa, prof, workdir, store, threads=threads)
     hits = classify(hits, markers)
-    found = replicons(fasta, hits)
+    found = replicons(assembly, hits)
     plasmids = sum(1 for r in found.values()
                    if r.kind in ("plasmid", "plasmid-like"))
     log.debug("%s: %d recombinase hits (%d typed from context), "
@@ -873,10 +812,8 @@ def annotate(accession: str, fasta: Path, prof: Profiles, workdir: Path,
 
 
 def window_for(subfamily: str, window: int | None = None) -> int:
-    """How far this subfamily reaches: `window` if given, else per type."""
-    if window is not None:
-        return window
-    return SUBFAMILY_WINDOWS.get(subfamily, DEFAULT_WINDOW)
+    """How far this subfamily reaches: `window` if given, else its own."""
+    return rules_for(subfamily).window if window is None else window
 
 
 def _flanking_pair(hits: Sequence[Recombinase], element: AmrElement,
@@ -891,7 +828,7 @@ def _flanking_pair(hits: Sequence[Recombinase], element: AmrElement,
     """
     left, right = set(), set()
     for hit in hits:
-        if hit.subfamily not in IS_TN_SUBFAMILIES:
+        if not rules_for(hit.subfamily).is_tn:
             continue
         gap = max(hit.start - element.stop, element.start - hit.stop, 0)
         if gap > window_for(hit.subfamily, window):
@@ -935,7 +872,7 @@ def contexts(genome: GenomeMge, elements: Iterable[AmrElement],
         for hit in here:
             if hit.model in CONTEXT_EXCLUDED:
                 continue
-            if hit.subfamily in IS_TN_SUBFAMILIES and hit.model not in paired:
+            if rules_for(hit.subfamily).is_tn and hit.model not in paired:
                 # A lone transposase beside the gene: present, but not
                 # the arrangement that would have moved it.
                 continue
@@ -994,10 +931,33 @@ class ContextDiff:
     relative_contexts: str
     relatives_with_gene: int
     relatives_compared: int
+    #: "same", "different", "query only" or "inconclusive".
     verdict: str
     note: str = ""
     #: Empty when the finding stands on its own; otherwise why it does not.
     caveat: str = ""
+
+
+@dataclass(frozen=True)
+class Findings:
+    """What --mge adds to one query's comparison. Empty when it did not run.
+
+    Both mappings are keyed by genome name, the query's own under
+    `models.QUERY`.
+    """
+
+    #: The annotation of each genome that could be annotated.
+    genomes: Mapping[str, GenomeMge] = field(default_factory=dict)
+    #: Per genome, the context of each AMR gene compared.
+    contexts: Mapping[str, Mapping[str, MgeContext]] = field(
+        default_factory=dict)
+    #: Each query gene's context against the relatives'.
+    diffs: Sequence[ContextDiff] = ()
+
+    @property
+    def changed(self) -> set[str]:
+        """Query genes whose context is not the relatives', firmly or not."""
+        return {d.symbol for d in self.diffs if d.verdict != "same"}
 
 
 def _plasmid(context: MgeContext) -> bool:
@@ -1005,12 +965,7 @@ def _plasmid(context: MgeContext) -> bool:
 
 
 def association(context: MgeContext) -> tuple[bool, str]:
-    """The element a gene is associated with, as comparisons judge it."""
-    return _axis(context)
-
-
-def _axis(context: MgeContext) -> tuple[bool, str]:
-    """What the comparison actually turns on.
+    """The element a gene is associated with, as comparisons judge it.
 
     Not the replicon word: a draft relative's chromosomal contig is only
     ever "unplaced", so comparing those words would mark every intrinsic
@@ -1076,10 +1031,10 @@ def compare(query: Mapping[str, MgeContext],
         if not carried:
             verdict, note = "query only", "no annotated relative carries it"
         else:
-            axes = Counter(_axis(c) for c in carried)
+            axes = Counter(association(c) for c in carried)
             commonest = max(axes.values())
             modal = {axis for axis, n in axes.items() if n == commonest}
-            if _axis(context) in modal:
+            if association(context) in modal:
                 verdict, note = "same", ""
             else:
                 verdict = "different"
@@ -1150,7 +1105,7 @@ def contigs_of_interest(
     return with_gained, {k: sorted(set(v)) for k, v in with_novel.items()}
 
 
-def write_contigs(fasta: Path, wanted: Mapping[str, Sequence[str]],
+def write_contigs(assembly: Path, wanted: Mapping[str, Sequence[str]],
                   dest: Path, note: str) -> int:
     """Copy the named contigs out of an assembly, recording why each is here.
 
@@ -1160,9 +1115,8 @@ def write_contigs(fasta: Path, wanted: Mapping[str, Sequence[str]],
     if not wanted:
         return 0
     dest.parent.mkdir(parents=True, exist_ok=True)
-    opener = gzip.open if fasta.suffix == ".gz" else open
     written = 0
-    with opener(fasta, "rt") as handle, dest.open("w") as out:  # type: ignore[operator]
+    with fasta.open_text(assembly) as handle, dest.open("w") as out:
         keeping = False
         for line in handle:
             if line.startswith(">"):
@@ -1223,7 +1177,7 @@ def order_columns(columns: Sequence[str],
         best_n = 0
         for genome, found in contexts.items():
             n = sum(1 for symbol in block if symbol in found)
-            if n > best_n or (n == best_n and genome == "query" and n):
+            if n > best_n or (n == best_n and genome == QUERY and n):
                 best, best_n = found, n
         return best
 

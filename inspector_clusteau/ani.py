@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import csv
 import logging
-import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from inspector_clusteau import tools
 from inspector_clusteau.errors import ExternalToolError
 from inspector_clusteau.models import AniHit
 
@@ -32,22 +32,31 @@ def batch_for_memory(memory_gb: float = DEFAULT_MEMORY_GB) -> int:
     return max(1, int(memory_gb * 1024 / MB_PER_REFERENCE))
 
 
-def compare(query: Path, references: dict[str, Path], workdir: Path, *,
+def _skani(args: Sequence[str]) -> None:
+    """Run one skani subcommand, raising on any failure."""
+    proc = tools.run(["skani", *args], install=(
+        "`pixi install` provides it, or `conda install -c bioconda skani`"))
+    if proc.returncode != 0:
+        raise ExternalToolError(
+            f"skani {args[0]} failed:\n{proc.stderr.strip()}")
+
+
+def compare(query: Path, references: Mapping[str, Path], workdir: Path, *,
             threads: int = 8, min_af: float = 15.0,
             preset: str | None = None,
-            batch_size: int | None = None) -> list[AniHit]:
+            memory_gb: float = DEFAULT_MEMORY_GB) -> list[AniHit]:
     """ANI of `query` against each reference, best match first.
 
-    `references` maps assembly accession to a local FASTA (skani reads gzip).
-    Accessions come back by path, so the caller controls naming. References
-    go in batches of `batch_size` to bound peak memory, the default keeping
-    one call near `DEFAULT_MEMORY_GB`. Batching does not change the results.
+    `references` maps a genome's name to a local FASTA (skani reads gzip),
+    and hits come back under those names. References go in batches sized to
+    keep one skani call near `memory_gb`. Batching does not change the
+    results.
     """
     if not references:
         return []
 
     workdir.mkdir(parents=True, exist_ok=True)
-    size = batch_size or batch_for_memory()
+    size = batch_for_memory(memory_gb)
     # Sorted, so the split into batches is reproducible run to run.
     items = sorted(references.items())
     batches = [items[i:i + size] for i in range(0, len(items), size)]
@@ -65,7 +74,7 @@ def compare(query: Path, references: dict[str, Path], workdir: Path, *,
     return hits
 
 
-def _run_batch(query: Path, references: dict[str, Path], workdir: Path,
+def _run_batch(query: Path, references: Mapping[str, Path], workdir: Path,
                index: int, *, threads: int, min_af: float,
                preset: str | None) -> list[AniHit]:
     """One `skani dist` call over a single batch of references."""
@@ -74,21 +83,9 @@ def _run_batch(query: Path, references: dict[str, Path], workdir: Path,
     ref_list.write_text("\n".join(by_path) + "\n")
     out = workdir / f"skani_out_{index}.tsv"
 
-    cmd = ["skani", "dist", "-q", str(query.resolve()), "--rl", str(ref_list),
-           "-t", str(threads), "-o", str(out), "--min-af", str(min_af)]
-    if preset:
-        cmd.append(f"--{preset}")
-
-    try:
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.PIPE)
-    except FileNotFoundError as exc:
-        raise ExternalToolError(
-            "skani not found on PATH; `pixi install` provides it, or "
-            "`conda install -c bioconda skani`") from exc
-    except subprocess.CalledProcessError as exc:
-        detail = (exc.stderr or b"").decode(errors="replace").strip()
-        raise ExternalToolError(f"skani failed:\n{detail}") from exc
+    _skani(["dist", "-q", str(query.resolve()), "--rl", str(ref_list),
+            "-t", str(threads), "-o", str(out), "--min-af", str(min_af),
+            *([f"--{preset}"] if preset else [])])
 
     hits = []
     with open(out) as handle:
@@ -108,31 +105,22 @@ def triangle(genomes: Mapping[str, Path], workdir: Path, *,
              threads: int = 3) -> tuple[list[str], list[list[float]]]:
     """All-against-all ANI distances, as a lower-triangular matrix.
 
-    For the sources that publish no tree. skani `--distance` gives 100 - ANI,
-    which is what a distance method wants. Returns the names in matrix order
-    and the triangle, row i holding i + 1 values with 0.0 on the diagonal.
+    For a tree where no source publishes one. skani `--distance` gives
+    100 - ANI, which is what a distance method wants. Returns the names in
+    matrix order and the triangle, row i holding i + 1 values with 0.0 on
+    the diagonal.
     """
     workdir.mkdir(parents=True, exist_ok=True)
     listing = workdir / "triangle_input.txt"
-    order = list(genomes)
     # skani labels rows by file path, so keep a way back to the name.
-    by_path = {str(genomes[name].resolve()): name for name in order}
+    by_path = {str(path.resolve()): name for name, path in genomes.items()}
     listing.write_text("".join(f"{path}\n" for path in by_path))
 
     out = workdir / "triangle.txt"
-    cmd = ["skani", "triangle", "-l", str(listing), "-o", str(out),
-           "--distance", "-t", str(threads)]
     log.info("skani: all-against-all over %d genomes, for the tree",
-             len(order))
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True,
-                              check=False)
-    except FileNotFoundError as exc:
-        raise ExternalToolError(
-            "skani not found on PATH; `pixi install` provides it") from exc
-    if proc.returncode != 0:
-        raise ExternalToolError(
-            f"skani triangle failed:\n{proc.stderr.strip()}")
+             len(genomes))
+    _skani(["triangle", "-l", str(listing), "-o", str(out),
+            "--distance", "-t", str(threads)])
     return _read_triangle(out, by_path)
 
 

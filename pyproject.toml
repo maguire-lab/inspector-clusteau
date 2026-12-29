@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "inspector-clusteau"
 version = "0.2.0"
-description = "Find the closest NCBI Pathogen Detection relatives of a local genome and summarise relative contextual data (time, place, AST if available) and compare AMR genotypes."
+description = "Find the closest relatives of a local genome in NCBI Pathogen Detection, AllTheBacteria or your own assemblies, summarise their contextual data (time, place, AST if available) and compare AMR genotypes and mobile-element context."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "GPL-3.0-or-later"

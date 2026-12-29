@@ -8,7 +8,8 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import IO, Any
 
-from inspector_clusteau.constants import NULLS
+#: How Pathogen Detection writes "no data".
+_NULLS = frozenset({"", "NULL", "null", "-", "NA", "N/A"})
 
 # PD genotype fields pack many values into one cell, so rows can be long.
 csv.field_size_limit(10 * 1024 * 1024)
@@ -16,7 +17,7 @@ csv.field_size_limit(10 * 1024 * 1024)
 
 def is_null(value: str | None) -> bool:
     """True when a PD field carries no data."""
-    return value is None or value.strip() in NULLS
+    return value is None or value.strip() in _NULLS
 
 
 def clean(value: str | None) -> str:

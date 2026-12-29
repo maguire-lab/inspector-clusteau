@@ -18,18 +18,12 @@ import re
 import shutil
 import subprocess
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from inspector_clusteau.errors import ClusteauError, ExternalToolError
 
 log = logging.getLogger(__name__)
-
-#: The binary. A single file, usually on PATH as this.
-ATB = "atb"
-
-#: Named in the report header, so a reader knows what was searched.
-SOURCE = "AllTheBacteria (2.76M assemblies, sketch index)"
 
 #: The metadata tables this tool reads, and nothing else. `atb fetch` with
 #: no --tables also pulls amrfinderplus.parquet, 1.2 GB that expands to
@@ -48,10 +42,6 @@ ENA_TABLES = ("ena_20250506.parquet", "ena_20240801.parquet",
 #: Most assemblies fetched at once, however large the CPU budget is. The
 #: limit is the link and the remote bucket, not this machine.
 MAX_PARALLEL_DOWNLOADS = 24
-
-#: Roughly what a first run downloads, for the warning before it starts.
-SKETCH_GB = 4.2
-TABLES_MB = 550
 
 #: Metadata columns worth having for every relative. The starred ones in
 #: `atb columns` are parquet-only and slower, but they carry the fields the
@@ -83,18 +73,6 @@ class Hit:
     n50: int = 0
 
 
-@dataclass
-class Relatives:
-    """The sketch search's answer, with whatever metadata came back."""
-
-    hits: list[Hit] = field(default_factory=list)
-    rows: dict[str, dict[str, str]] = field(default_factory=dict)
-
-    @property
-    def samples(self) -> list[str]:
-        return [h.sample for h in self.hits]
-
-
 def data_dir(cache: Path) -> Path:
     """Where atb's tables and sketch index live, under our own cache.
 
@@ -105,10 +83,9 @@ def data_dir(cache: Path) -> Path:
 
 
 def _run(args: Sequence[str], what: str, *, cache: Path | None = None,
-         timeout: int = 3600,
-         stream: bool = False) -> subprocess.CompletedProcess[str]:
+         timeout: int = 3600) -> subprocess.CompletedProcess[str]:
     """Run an `atb` subcommand, turning its failures into our errors."""
-    full = [ATB, *args]
+    full = ["atb", *args]
     if cache is not None:
         full += ["--data-dir", str(data_dir(cache))]
     try:
@@ -164,8 +141,8 @@ def ensure_ready(cache: Path, *, timeout: int = 10800) -> None:
 
     missing = _have_tables(cache)
     if missing:
-        log.info("atb: fetching %d metadata table(s), about %d MB "
-                 "(first run only)", len(missing), TABLES_MB)
+        log.info("atb: fetching %d metadata table(s), about 550 MB "
+                 "(first run only)", len(missing))
         _run(["fetch", "--tables", ",".join(missing), "--yes"],
              "fetch", cache=cache, timeout=timeout)
 
@@ -188,31 +165,17 @@ def ensure_ready(cache: Path, *, timeout: int = 10800) -> None:
         log.info("atb: installing sketchlib")
         _run(["sketch", "install"], "sketch install", cache=cache,
              timeout=timeout)
-        log.info("atb: fetching the sketch index, about %.1f GB "
-                 "(first run only; this takes a while)", SKETCH_GB)
+        log.info("atb: fetching the sketch index, about 4.2 GB "
+                 "(first run only; this takes a while)")
         _run(["sketch", "fetch"], "sketch fetch", cache=cache,
              timeout=timeout)
     log.info("atb: database ready in %s", where)
 
 
-def available() -> bool:
-    """Whether the atb binary can be found."""
-    return shutil.which(ATB) is not None
-
-
 def require() -> None:
     """Fail now, with instructions, rather than deep in a run."""
-    if not available():
+    if shutil.which("atb") is None:
         raise ClusteauError(_missing())
-
-
-def version() -> str:
-    """The atb version string, for the run's provenance."""
-    proc = _run(["version"], "version", timeout=120)
-    for line in proc.stdout.splitlines():
-        if ":" in line:
-            return line.split(":", 1)[1].strip()
-    return proc.stdout.strip() or "unknown"
 
 
 def _rows(text: str) -> list[dict[str, str]]:

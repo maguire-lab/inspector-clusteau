@@ -9,19 +9,22 @@ import pytest
 
 from inspector_clusteau import rng
 from inspector_clusteau.cli import (
-    MAX_ANNOTATION_JOBS,
-    MIN_THREADS_PER_JOB,
-    _annotation_jobs,
-    _outdir_for,
     build_parser,
     check_arguments,
-    default_outdir,
-    query_stem,
+    csv_set,
+    element_types,
     resolve_queries,
     source_names,
 )
 from inspector_clusteau.errors import ClusteauError
 from inspector_clusteau.figure import best_context, tip_detail
+from inspector_clusteau.pipeline import (
+    MAX_ANNOTATION_JOBS,
+    MIN_THREADS_PER_JOB,
+    _annotation_jobs,
+    _outdir_for,
+    default_outdir,
+)
 
 
 class TestDefaultOutdir:
@@ -233,10 +236,6 @@ class TestBatchOutdirs:
         assert got.name.endswith("_a") and got.name[:8].isdigit()
 
 
-def test_query_stem_strips_compression():
-    assert query_stem(Path("/x/isolate.fna.gz")) == "isolate"
-
-
 class TestTipLabels:
     """What goes under each tip on the phylogeny."""
 
@@ -347,15 +346,48 @@ class TestCheckArguments:
             check_arguments(self.parse("--source", "local"))
 
     def test_atb_needs_neither(self):
-        assert check_arguments(self.parse("--source", "atb")) == ["atb"]
+        args = self.parse("--source", "atb")
+        check_arguments(args)
+        assert args.source == ["atb"]
 
     def test_mixture_needs_what_each_part_needs(self):
         args = self.parse("--source", "pd,local", "--pd-group", "Klebsiella",
                           "--genomes", "/tmp/genomes")
-        assert check_arguments(args) == ["pd", "local"]
+        check_arguments(args)
+        assert args.source == ["pd", "local"]
 
     def test_group_without_pd_is_not_an_error(self):
         # Ignored, not fatal: a user moving between sources should not
         # have to strip the options the other one wanted.
-        assert check_arguments(
-            self.parse("--source", "atb", "--pd-group", "Klebsiella")) == ["atb"]
+        args = self.parse("--source", "atb", "--pd-group", "Klebsiella")
+        check_arguments(args)
+        assert args.source == ["atb"]
+
+    def test_listed_options_leave_parsed(self):
+        # The rest of the program reads these as collections, never text.
+        args = self.parse("--source", "atb", "--element-types", "amr,stress",
+                          "--exclude", "GCA_1.1, GCA_2.1")
+        check_arguments(args)
+        assert args.element_types == ["AMR", "STRESS"]
+        assert args.exclude == {"GCA_1.1", "GCA_2.1"}
+
+    def test_nothing_is_excluded_by_default(self):
+        args = self.parse("--source", "atb")
+        check_arguments(args)
+        assert args.exclude == set()
+        assert args.element_types == ["AMR", "BIOCIDE"]
+
+
+class TestElementTypes:
+    def test_unknown_type_is_refused_by_name(self):
+        with pytest.raises(ClusteauError, match="unknown --element-types: X"):
+            element_types("AMR,x")
+
+
+class TestCsvSet:
+    def test_splits_and_strips(self):
+        assert csv_set(" a, b ,,c") == {"a", "b", "c"}
+
+    def test_empty_is_empty(self):
+        assert csv_set("") == set()
+        assert csv_set(None) == set()

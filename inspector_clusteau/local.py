@@ -17,9 +17,6 @@ from inspector_clusteau.errors import ClusteauError
 
 log = logging.getLogger(__name__)
 
-#: Named in the report header, with the genome count appended.
-SOURCE = "local collection"
-
 #: Compression suffixes stripped before the extension, since skani, the
 #: gene caller and the quality check all read gzip directly.
 PACKED = (".gz", ".bz2", ".xz", ".zst")

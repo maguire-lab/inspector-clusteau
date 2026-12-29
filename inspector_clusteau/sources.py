@@ -14,6 +14,10 @@ otherwise the ranking would record which database found a genome rather
 than how close it is. And PD and ATB overlap heavily, so a genome found
 twice is dropped on the BioSample accession they share, keeping whichever
 source was asked first.
+
+Every source reads the run's options from the parsed command line: `args`
+is the one settings object of a run, with `--source`, `--element-types`
+and `--exclude` already split into collections.
 """
 
 from __future__ import annotations
@@ -27,11 +31,11 @@ from pathlib import Path
 import requests
 
 from inspector_clusteau import (
+    amr,
     analysis,
     ani,
     atb,
     catalog,
-    constants,
     local,
     metadata,
     models,
@@ -100,12 +104,13 @@ class PdContext:
     #: Everything that aligned, of which the neighbours are the top few.
     ranked: Sequence[models.Relative] = ()
     expanded_clusters: Sequence[str] = ()
-    #: Metadata for the relatives *and* the rest of their clusters, which
-    #: is the context the AST section compares them against.
-    rows: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    #: Measured AST per relative, and per isolate of the matched clusters:
+    #: the larger sample the relatives' own tally is read against.
     relative_ast: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
     cluster_ast: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    #: Isolate -> cluster, over every member of the matched clusters.
     cluster_of: Mapping[str, str] = field(default_factory=dict)
+    #: Isolates in the whole group with any AST at all.
     ast_isolates: int = 0
     #: Elements carried by nearly every isolate of the group, with the
     #: count carrying each. Intrinsic, so hidden unless --show-all.
@@ -129,10 +134,22 @@ class Source:
 
     #: As spelled in --source.
     name = ""
+    #: How a figure title names it.
+    title = ""
+
+    def __init__(self, args: argparse.Namespace,
+                 session: requests.Session) -> None:
+        self.args = args
+        self.session = session
 
     @property
     def label(self) -> str:
         """How the report names this source."""
+        raise NotImplementedError
+
+    @property
+    def population(self) -> str:
+        """What the report calls the genomes the query was compared against."""
         raise NotImplementedError
 
     def prepare(self) -> None:
@@ -141,6 +158,14 @@ class Source:
     def find(self, query: Path, workdir: Path) -> SourceResult:
         """The relatives this source offers for one query."""
         raise NotImplementedError
+
+
+def _skani(query: Path, references: Mapping[str, Path], workdir: Path,
+           args: argparse.Namespace) -> list[models.AniHit]:
+    """The query against these references, under the run's skani options."""
+    return ani.compare(query, references, workdir, threads=args.threads,
+                       min_af=args.min_af, preset=args.skani_preset,
+                       memory_gb=args.skani_memory)
 
 
 # --------------------------------------------------------------------------
@@ -156,6 +181,7 @@ class GroupData:
     by_cluster: dict[str, list[models.Isolate]]
     coverage: models.Coverage
     assemblies: AssemblyCache
+    #: The cluster representatives, by assembly accession, and their FASTA.
     screened: dict[str, models.Isolate]
     fasta: dict[str, Path]
 
@@ -191,23 +217,26 @@ class PdSource(Source):
     """NCBI Pathogen Detection, screened in two stages with skani."""
 
     name = "pd"
+    title = "Pathogen Detection"
 
-    def __init__(self, args: argparse.Namespace, session: requests.Session,
-                 cache: Path, types: Sequence[str]) -> None:
-        self.args = args
-        self.session = session
-        self.cache = cache
-        self.types = list(types)
+    def __init__(self, args: argparse.Namespace,
+                 session: requests.Session) -> None:
+        super().__init__(args, session)
         self.group: GroupData | None = None
+        #: Gene symbol -> STRESS subtype, to split PD's stress column.
         self.subtype_of: dict[str, str] = {}
 
     @property
     def label(self) -> str:
         return "NCBI Pathogen Detection"
 
+    @property
+    def population(self) -> str:
+        return str(self.args.pd_group)
+
     def prepare(self) -> None:
         """Fetch and screen the group once, however many queries follow."""
-        args, session, cache = self.args, self.session, self.cache
+        args, session, cache = self.args, self.session, self.args.cache
         run = pdftp.latest_run(session, args.pd_group)
         log.info("group: %s, latest SNP run %s", args.pd_group, run)
         isolates = pdftp.cluster_list(session, args.pd_group, run, cache)
@@ -219,7 +248,7 @@ class PdSource(Source):
             raise ClusteauError("no candidate isolates with assemblies found")
         representatives, coverage = analysis.pick_representatives(
             by_cluster, limit=args.pd_max_candidates,
-            strategy=args.pd_rep_strategy)
+            strategy=args.pd_rep_strategy, seed=args.seed)
         if args.pd_max_candidates is None:
             log.info("stage 1: screening all %d SNP clusters in the group",
                      coverage.clusters_screened)
@@ -244,7 +273,8 @@ class PdSource(Source):
         stress gene in one column, and nothing in it says which subtype a
         symbol belongs to.
         """
-        wanted = [t for t in self.types if t in constants.STRESS_SUBTYPES]
+        wanted = [t for t in self.args.element_types
+                  if t in amr.STRESS_SUBTYPES]
         if not wanted:
             return {}
         subtype_of = catalog.subtypes(
@@ -265,12 +295,9 @@ class PdSource(Source):
         if group is None:                       # pragma: no cover - misuse
             raise ClusteauError("the PD group was never prepared")
         args = self.args
-        workdir.mkdir(parents=True, exist_ok=True)
-        batch = ani.batch_for_memory(args.skani_memory)
 
-        stage1 = ani.compare(query, group.fasta, workdir, batch_size=batch,
-                             threads=args.threads, min_af=args.min_af,
-                             preset=args.skani_preset)
+        # Stage 1: the query against one representative per cluster.
+        stage1 = _skani(query, group.fasta, workdir, args)
         if not stage1:
             raise ClusteauError(
                 "no screened assembly aligned to the query above --min-af. "
@@ -297,14 +324,11 @@ class PdSource(Source):
                      ", ".join(best), len(expanded))
             member_fasta = group.assemblies.fetch(
                 list(expanded), "cluster-member assemblies")
-            stage2 = ani.compare(query, member_fasta, workdir,
-                                 threads=args.threads, batch_size=batch,
-                                 min_af=args.min_af, preset=args.skani_preset)
+            stage2 = _skani(query, member_fasta, workdir, args)
 
         ranked = analysis.rank([stage1, stage2],
                                {**group.screened, **expanded},
-                               expanded=expanded,
-                               exclude=csv_set(args.exclude),
+                               expanded=expanded, exclude=args.exclude,
                                min_ani=args.min_ani)
         if not ranked:
             raise ClusteauError("no relatives passed the ANI/AF thresholds")
@@ -316,7 +340,8 @@ class PdSource(Source):
 
         # One pass over the metadata table serves the relatives and the
         # cluster context behind the AST section.
-        members = self._cluster_members(best, group)
+        members = {i.target_acc: i.pds_acc for cluster in best
+                   for i in group.by_cluster.get(cluster, []) if i.target_acc}
         targets = {r.target_acc for r in relatives if r.target_acc}
         collected = metadata.scan(group.meta_path,
                                   collect=targets | set(members),
@@ -327,8 +352,8 @@ class PdSource(Source):
         on_disk = {**group.fasta, **member_fasta}
         return SourceResult(
             neighbours=self._neighbours(relatives, on_disk, collected.rows),
-            pd=self._context(relatives, group, ranked, collected, members,
-                             expanded_clusters=best))
+            pd=self._context(ranked, targets, members, collected,
+                             group=group, expanded_clusters=best))
 
     def _neighbours(self, relatives: Sequence[models.Relative],
                     on_disk: Mapping[str, Path],
@@ -350,26 +375,22 @@ class PdSource(Source):
             row = rows.get(relative.target_acc, {})
             found.append(Neighbour(
                 relative=relative, fasta=fasta, row=row,
-                elements=relative_genotypes(row, self.types, self.subtype_of),
+                elements=relative_genotypes(row, self.args.element_types,
+                                            self.subtype_of),
                 stats=quality.from_metadata(relative.target_acc, row)))
         return found
 
-    @staticmethod
-    def _cluster_members(best: Sequence[str],
-                         group: GroupData) -> dict[str, str]:
-        """Isolate -> cluster, over every member of the matched clusters."""
-        return {i.target_acc: i.pds_acc for cluster in best
-                for i in group.by_cluster.get(cluster, []) if i.target_acc}
-
-    def _context(self, relatives: Sequence[models.Relative],
-                 group: GroupData, ranked: Sequence[models.Relative],
-                 collected: metadata.ScanResult,
-                 members: Mapping[str, str], *,
+    def _context(self, ranked: Sequence[models.Relative], targets: set[str],
+                 members: Mapping[str, str],
+                 collected: metadata.ScanResult, *, group: GroupData,
                  expanded_clusters: Sequence[str]) -> PdContext:
-        """AST, cluster membership, the group's core genes and the tree."""
+        """AST, cluster membership, the group's core genes and the tree.
+
+        `ranked` is every aligned genome, best first; `targets` the
+        relatives kept from it, and `members` every isolate of the
+        clusters they matched.
+        """
         args = self.args
-        rows = collected.rows
-        targets = {r.target_acc for r in relatives if r.target_acc}
 
         core = ({} if args.show_all
                 else {s: collected.gene_isolates[s]
@@ -380,24 +401,24 @@ class PdSource(Source):
                      len(core), args.pd_core_threshold * 100, args.pd_group,
                      collected.isolates, ", ".join(sorted(core)))
 
-        relative_ast = {t: a for t in targets
-                        if (a := metadata.parse_ast(
-                            rows.get(t, {}).get("AST_phenotypes")))}
-        cluster_ast = {t: a for t in members
-                       if (a := metadata.parse_ast(
-                           rows.get(t, {}).get("AST_phenotypes")))}
+        def measured(isolates: set[str]) -> dict[str, dict[str, str]]:
+            return {t: a for t in isolates
+                    if (a := metadata.parse_ast(
+                        collected.rows.get(t, {}).get("AST_phenotypes")))}
+
+        relative_ast, cluster_ast = measured(targets), measured(set(members))
         log.info("phenotypes: AST for %d/%d relatives and %d/%d isolates in "
                  "the matched clusters", len(relative_ast), len(targets),
                  len(cluster_ast), len(members))
 
         bundle = None
-        if relatives and relatives[0].pds_acc:
+        if ranked and ranked[0].pds_acc:
             bundle = pdftp.cluster_tree(self.session, args.pd_group,
-                                        relatives[0].pds_acc, self.cache)
+                                        ranked[0].pds_acc, args.cache)
         return PdContext(
             searched=True, core_threshold=args.pd_core_threshold,
             run=group.run, coverage=group.coverage, ranked=ranked,
-            expanded_clusters=list(expanded_clusters), rows=rows,
+            expanded_clusters=list(expanded_clusters),
             relative_ast=relative_ast, cluster_ast=cluster_ast,
             cluster_of=members, ast_isolates=collected.ast_isolates,
             core=core, group_isolates=collected.isolates,
@@ -441,33 +462,32 @@ class AtbSource(Source):
     """AllTheBacteria, searched through its sketch index."""
 
     name = "atb"
-
-    def __init__(self, args: argparse.Namespace, cache: Path) -> None:
-        self.args = args
-        self.cache = cache
+    title = "AllTheBacteria"
 
     @property
     def label(self) -> str:
-        return atb.SOURCE
+        return "AllTheBacteria (2.76M assemblies, sketch index)"
+
+    @property
+    def population(self) -> str:
+        return "all bacteria"
 
     def prepare(self) -> None:
-        atb.require()
-        atb.ensure_ready(self.cache)
+        atb.ensure_ready(self.args.cache)
 
     def find(self, query: Path, workdir: Path) -> SourceResult:
-        args = self.args
-        excluded = csv_set(args.exclude)
-        hits = atb.sketch_query(query, self.cache, knn=args.top,
+        args, cache = self.args, self.args.cache
+        hits = atb.sketch_query(query, cache, knn=args.top,
                                 threads=args.threads)
         hits = [h for h in hits
-                if h.sample not in excluded and h.ani >= args.min_ani]
+                if h.sample not in args.exclude and h.ani >= args.min_ani]
         if not hits:
             raise ClusteauError(
                 "no AllTheBacteria genome matched the query; check that the "
                 "sketch index is downloaded (`atb sketch fetch`)")
-        rows = atb.metadata([h.sample for h in hits], self.cache)
-        fasta = atb.download(rows, self.cache / "atb" / "assemblies",
-                             self.cache, parallel=args.threads)
+        rows = atb.metadata([h.sample for h in hits], cache)
+        fasta = atb.download(rows, cache / "atb" / "assemblies", cache,
+                             parallel=args.threads)
         found = []
         for hit in hits:
             if hit.sample not in fasta:
@@ -494,14 +514,20 @@ class LocalSource(Source):
     """Assemblies already on this machine, ranked with skani."""
 
     name = "local"
+    title = "Local"
 
-    def __init__(self, args: argparse.Namespace) -> None:
-        self.args = args
+    def __init__(self, args: argparse.Namespace,
+                 session: requests.Session) -> None:
+        super().__init__(args, session)
         self.genomes: dict[str, Path] = {}
 
     @property
     def label(self) -> str:
-        return f"{local.SOURCE} ({len(self.genomes)} genomes)"
+        return f"local collection ({len(self.genomes)} genomes)"
+
+    @property
+    def population(self) -> str:
+        return "a local collection"
 
     def prepare(self) -> None:
         self.genomes = local.collect(self.args.genomes or [])
@@ -509,19 +535,14 @@ class LocalSource(Source):
 
     def find(self, query: Path, workdir: Path) -> SourceResult:
         args = self.args
-        workdir.mkdir(parents=True, exist_ok=True)
-        references = local.without(self.genomes, query,
-                                   csv_set(args.exclude))
+        references = local.without(self.genomes, query, args.exclude)
         if not references:
             raise ClusteauError(
                 "the local collection holds nothing to compare against "
                 "once the query itself is left out")
         log.info("local: comparing the query against %d assemblies",
                  len(references))
-        hits = ani.compare(query, references, workdir,
-                           threads=args.threads, min_af=args.min_af,
-                           preset=args.skani_preset,
-                           batch_size=ani.batch_for_memory(args.skani_memory))
+        hits = _skani(query, references, workdir, args)
         kept = [h for h in hits if h.ani >= args.min_ani][:args.top]
         if not kept:
             raise ClusteauError(
@@ -547,21 +568,13 @@ class LocalSource(Source):
 # Asking several at once
 # --------------------------------------------------------------------------
 
-def csv_set(value: str | None) -> set[str]:
-    """`--exclude a,b` as a set. An unsplit string would match nothing."""
-    return {item.strip() for item in (value or "").split(",") if item.strip()}
-
-
-def build(names: Sequence[str], args: argparse.Namespace,
-          session: requests.Session, cache: Path,
-          types: Sequence[str]) -> list[Source]:
+def build(args: argparse.Namespace,
+          session: requests.Session) -> list[Source]:
     """The sources named in --source, in the order they will be asked."""
-    made: dict[str, Source] = {
-        "pd": PdSource(args, session, cache, types),
-        "atb": AtbSource(args, cache),
-        "local": LocalSource(args),
-    }
-    return [made[name] for name in NAMES if name in set(names)]
+    made: dict[str, type[Source]] = {
+        "pd": PdSource, "atb": AtbSource, "local": LocalSource}
+    return [made[name](args, session) for name in NAMES
+            if name in args.source]
 
 
 def merge(results: Sequence[SourceResult]) -> list[Neighbour]:
@@ -573,8 +586,9 @@ def merge(results: Sequence[SourceResult]) -> list[Neighbour]:
 
     A genome in two databases is one genome: PD and ATB both key on a
     BioSample, so a duplicate is caught and the first source asked keeps
-    it. A local assembly has no accession to match on, so a local copy of a
-    database genome is kept twice and appears twice in the tree.
+    it. A local assembly is matched on its file name alone, so a local copy
+    of a database genome is caught only when it is named after the
+    accession; otherwise it is kept twice and appears twice in the tree.
     """
     seen: set[str] = set()
     pooled: list[Neighbour] = []
@@ -606,7 +620,7 @@ def _closest(neighbour: Neighbour) -> tuple[float, float, str]:
             neighbour.relative.asm_acc or neighbour.name)
 
 
-def rerank(query: Path, neighbours: Sequence[Neighbour], workdir: Path, *,
+def rerank(query: Path, neighbours: Sequence[Neighbour], workdir: Path,
            args: argparse.Namespace) -> list[Neighbour]:
     """Re-measure every candidate's ANI with skani, so one scale ranks them.
 
@@ -617,22 +631,18 @@ def rerank(query: Path, neighbours: Sequence[Neighbour], workdir: Path, *,
     candidate that will not align above --min-af is dropped: it was never
     comparable.
     """
-    workdir.mkdir(parents=True, exist_ok=True)
     by_name = {n.name: n for n in neighbours}
-    hits = ani.compare(query, {n.name: n.fasta for n in neighbours}, workdir,
-                       threads=args.threads, min_af=args.min_af,
-                       preset=args.skani_preset,
-                       batch_size=ani.batch_for_memory(args.skani_memory))
-    measured = [replace(by_name[h.asm_acc].relative, ani=h.ani,
-                        af_ref=h.af_ref, af_query=h.af_query)
-                for h in hits if h.asm_acc in by_name]
+    hits = _skani(query, {n.name: n.fasta for n in neighbours}, workdir, args)
     dropped = sorted(set(by_name) - {h.asm_acc for h in hits})
     if dropped:
         log.info("sources: %d candidate(s) did not align to the query above "
                  "--min-af and were dropped: %s", len(dropped),
                  ", ".join(dropped))
-    ranked = [replace(by_name[r.target_acc], relative=r)
-              for r in measured if r.ani >= args.min_ani]
+    ranked = [
+        replace(by_name[h.asm_acc],
+                relative=replace(by_name[h.asm_acc].relative, ani=h.ani,
+                                 af_ref=h.af_ref, af_query=h.af_query))
+        for h in hits if h.asm_acc in by_name and h.ani >= args.min_ani]
     ranked.sort(key=_closest)
     log.info("sources: %d relative(s) re-ranked on one skani scale", len(ranked))
     return ranked

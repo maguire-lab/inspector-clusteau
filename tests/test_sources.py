@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+import requests
+
 from inspector_clusteau import quality, sources
 from inspector_clusteau.models import Isolate, Relative
 from inspector_clusteau.sources import Neighbour, SourceResult
@@ -95,32 +97,25 @@ class TestMerge:
         assert sources.merge([SourceResult([])]) == []
 
 
-class TestCsvSet:
-    """--exclude, which was once read a character at a time."""
-
-    def test_comma_separated_list_is_split(self):
-        assert sources.csv_set("GCA_1, GCA_2") == {"GCA_1", "GCA_2"}
-
-    def test_one_accession_stays_whole(self):
-        assert sources.csv_set("SAMEA3212276") == {"SAMEA3212276"}
-
-    def test_nothing_excluded_is_an_empty_set(self):
-        assert sources.csv_set(None) == set()
-        assert sources.csv_set("") == set()
-
-
 class TestBuild:
     """Which sources a --source list asks, and in what order."""
 
     def test_sources_are_asked_in_a_fixed_order(self, tmp_path):
-        args = _args(tmp_path)
-        made = sources.build(["local", "pd"], args, None, tmp_path, ["AMR"])
+        made = sources.build(_args(tmp_path, "local", "pd"),
+                             requests.Session())
         assert [s.name for s in made] == ["pd", "local"]
 
     def test_only_what_was_asked_for_is_built(self, tmp_path):
-        made = sources.build(["atb"], _args(tmp_path), None, tmp_path,
-                             ["AMR"])
+        made = sources.build(_args(tmp_path, "atb"), requests.Session())
         assert [s.name for s in made] == ["atb"]
+
+    def test_each_source_names_itself_and_what_it_holds(self, tmp_path):
+        made = sources.build(_args(tmp_path, "pd", "atb", "local"),
+                             requests.Session())
+        assert [s.title for s in made] == [
+            "Pathogen Detection", "AllTheBacteria", "Local"]
+        assert [s.population for s in made] == [
+            "Klebsiella", "all bacteria", "a local collection"]
 
 
 class TestAtbMetadata:
@@ -147,10 +142,11 @@ class TestAtbMetadata:
         assert stats.contigs == 0
 
 
-def _args(tmp_path: Path) -> argparse.Namespace:
-    """The handful of options a source constructor reads."""
+def _args(tmp_path: Path, *source: str) -> argparse.Namespace:
+    """The options a source reads, as `cli.check_arguments` leaves them."""
     return argparse.Namespace(
-        genomes=[tmp_path], top=10, threads=2, exclude=None, min_ani=0.0,
+        source=list(source), element_types=["AMR"], cache=tmp_path, seed=0,
+        genomes=[tmp_path], top=10, threads=2, exclude=set(), min_ani=0.0,
         min_af=15.0, skani_preset=None, skani_memory=4.0, show_all=False,
         afp_db=None, pd_group="Klebsiella", pd_max_candidates=None,
         pd_rep_strategy="largest", pd_expand_clusters=3,

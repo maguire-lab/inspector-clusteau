@@ -13,13 +13,14 @@ from pathlib import Path
 
 import requests
 
-from inspector_clusteau.constants import PD_RESULTS
 from inspector_clusteau.errors import ClusteauError
 from inspector_clusteau.fetch import content_length, download, list_dir
 from inspector_clusteau.models import Isolate
 from inspector_clusteau.tsv import read_rows
 
 log = logging.getLogger(__name__)
+
+PD_RESULTS = "https://ftp.ncbi.nlm.nih.gov/pathogen/Results"
 
 _CLUSTER_LIST = re.compile(
     r"(PDG\d+\.\d+)\.reference_target\.cluster_list\.tsv$")

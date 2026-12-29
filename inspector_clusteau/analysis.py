@@ -5,13 +5,11 @@ Pure functions over the data model: no network, no subprocesses.
 
 from __future__ import annotations
 
-import random
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from inspector_clusteau import rng
-from inspector_clusteau.constants import INTERMEDIATE, RESISTANT, SUSCEPTIBLE
 from inspector_clusteau.models import (
     AniHit,
     Coverage,
@@ -22,10 +20,6 @@ from inspector_clusteau.models import (
 from inspector_clusteau.tsv import is_null
 
 REP_STRATEGIES = ("largest", "random")
-
-#: ANI/aligned-fraction above which a hit cannot be told apart from the query.
-IDENTICAL_ANI = 99.999
-IDENTICAL_AF = 99.0
 
 
 def group_by_cluster(isolates: Iterable[Isolate]) -> dict[str, list[Isolate]]:
@@ -40,20 +34,20 @@ def group_by_cluster(isolates: Iterable[Isolate]) -> dict[str, list[Isolate]]:
 def pick_representatives(by_cluster: Mapping[str, list[Isolate]], *,
                          limit: int | None = None,
                          strategy: str = "largest",
-                         draw: random.Random | None = None,
+                         seed: int = rng.DEFAULT,
                          ) -> tuple[list[Isolate], Coverage]:
     """One isolate per SNP cluster; every cluster unless `limit` subsamples.
 
     With no `limit` the whole group is screened. Subsampling by "largest"
     takes the biggest clusters first, covering the most isolates but
     favouring well-sampled lineages. "random" keeps rare lineages in
-    proportion, drawing on the run's seed or on `draw` if one is passed.
+    proportion, and one `seed` always draws the same sample.
     """
     clusters = list(by_cluster.items())
     if strategy == "largest":
         clusters.sort(key=lambda kv: (-len(kv[1]), kv[0]))
     else:
-        (draw or rng.stream("pd-representatives")).shuffle(clusters)
+        rng.stream(seed, "pd-representatives").shuffle(clusters)
 
     chosen = clusters if limit is None else clusters[:limit]
     representatives = [min(members, key=lambda i: i.asm_acc)
@@ -110,10 +104,12 @@ def rank(hit_sets: Sequence[Sequence[AniHit]],
                   key=lambda r: (-r.ani, -r.af_query, r.asm_acc))
 
 
-def indistinguishable(relatives: Iterable[Relative]) -> list[Relative]:
+def indistinguishable(relatives: Iterable[Relative], *,
+                      min_ani: float = 99.999,
+                      min_af: float = 99.0) -> list[Relative]:
     """Relatives that ANI cannot separate from the query (possible self-match)."""
     return [r for r in relatives
-            if r.ani >= IDENTICAL_ANI and r.af_query >= IDENTICAL_AF]
+            if r.ani >= min_ani and r.af_query >= min_af]
 
 
 # --------------------------------------------------------------------------
@@ -161,15 +157,16 @@ def jaccard(left: set[str], right: set[str]) -> float:
 
 def verdicts(query_symbols: set[str],
              relative_elements: Mapping[str, Mapping[str, str]],
-             n_relatives: int,
              fragmented: Mapping[str, str] | None = None,
              query_caveat: str = "") -> list[ElementVerdict]:
     """A verdict per element across the query and the relatives, sorted.
 
-    `fragmented` maps a relative to why its assembly is too poor to argue
-    from absence, `query_caveat` says the same of the query. A gene called
-    unique to the query, or absent from it, carries that caveat: it may just
-    be missing from an assembly.
+    `relative_elements` holds every relative compared, one with no element
+    at all included: it is what the counts are out of. `fragmented` maps a
+    relative to why its assembly is too poor to argue from absence, and
+    `query_caveat` says the same of the query. A gene called unique to the
+    query, or absent from it, carries that caveat: it may just be missing
+    from an assembly.
     """
     fragmented = fragmented or {}
     symbols = set(query_symbols)
@@ -197,7 +194,7 @@ def verdicts(query_symbols: set[str],
             in_query=symbol in query_symbols,
             n_relatives_with=sum(1 for e in relative_elements.values()
                                  if symbol in e),
-            n_relatives=n_relatives,
+            n_relatives=len(relative_elements),
             caveat=caveat_for(symbol),
         )
         for symbol in sorted(symbols)
@@ -210,25 +207,27 @@ def verdicts(query_symbols: set[str],
 # Phenotypes
 # --------------------------------------------------------------------------
 
-def _tally(counts: Mapping[str, int]) -> tuple[int, int, int, dict[str, int]]:
-    resistant = sum(n for p, n in counts.items() if p in RESISTANT)
-    intermediate = sum(n for p, n in counts.items() if p in INTERMEDIATE)
-    susceptible = sum(n for p, n in counts.items() if p in SUSCEPTIBLE)
-    known = RESISTANT | INTERMEDIATE | SUSCEPTIBLE
-    other = {p: n for p, n in counts.items() if p not in known}
-    return resistant, intermediate, susceptible, other
+#: PD's AST vocabulary, under the three calls the report counts. Anything
+#: else PD reports (ND, NS, ...) is tallied by its own name.
+_AST_CALLS = {"R": "resistant", "I": "intermediate", "SSD": "intermediate",
+              "S": "susceptible"}
 
 
 def summarise_ast(ast: Mapping[str, Mapping[str, str]]) -> list[PhenotypeCount]:
     """R/I/S per antibiotic across a set of isolates' AST results."""
-    per_drug: dict[str, Counter] = defaultdict(Counter)
+    per_drug: dict[str, Counter[str]] = defaultdict(Counter)
     for phenotypes in ast.values():
         for drug, phenotype in phenotypes.items():
             per_drug[drug][phenotype] += 1
-    return [
-        PhenotypeCount(antibiotic=drug, resistant=r, intermediate=i,
-                       susceptible=s, other=other)
-        for drug, counts in sorted(per_drug.items())
-        for r, i, s, other in [_tally(counts)]
-    ]
 
+    tallies = []
+    for drug, counts in sorted(per_drug.items()):
+        called: Counter[str] = Counter()
+        for phenotype, n in counts.items():
+            called[_AST_CALLS.get(phenotype, "")] += n
+        tallies.append(PhenotypeCount(
+            antibiotic=drug, resistant=called["resistant"],
+            intermediate=called["intermediate"],
+            susceptible=called["susceptible"],
+            other={p: n for p, n in counts.items() if p not in _AST_CALLS}))
+    return tallies

@@ -6,13 +6,13 @@ from pathlib import Path
 
 from inspector_clusteau import analysis, report
 from inspector_clusteau.analysis import ElementVerdict
+from inspector_clusteau.sources import PdContext
 
 
 def results(**kw) -> report.Results:
     base = {
         "query": Path("q.fna"),
         "group": "Testus",
-        "metadata": {},
         "query_elements": {},
         "relative_elements": {},
         "element_types": ("AMR",),
@@ -97,7 +97,6 @@ class TestWhichAssemblyUnderminesWhichClaim:
         found = analysis.verdicts(
             query_symbols=set(),
             relative_elements={"r1": {"vanA": "AMR"}, "r2": {}},
-            n_relatives=2,
             fragmented={"r2": "N50 20,000 < 60,000"})
         assert [v.caveat for v in found] == [""]
         assert found[0].confident
@@ -106,7 +105,6 @@ class TestWhichAssemblyUnderminesWhichClaim:
         found = analysis.verdicts(
             query_symbols=set(),
             relative_elements={"r1": {"vanA": "AMR"}},
-            n_relatives=1,
             query_caveat="the query is fragmented")
         assert found[0].caveat == "the query is fragmented"
         assert not found[0].confident
@@ -116,7 +114,6 @@ class TestWhichAssemblyUnderminesWhichClaim:
         found = analysis.verdicts(
             query_symbols={"mcr-10"},
             relative_elements={"r1": {}, "r2": {}},
-            n_relatives=2,
             fragmented={"r1": "N50 20,000 < 60,000"})
         assert found[0].verdict == "query_unique"
         assert "fragmented relative" in found[0].caveat
@@ -126,7 +123,6 @@ class TestWhichAssemblyUnderminesWhichClaim:
         found = analysis.verdicts(
             query_symbols={"blaOXA-48"},
             relative_elements={"r1": {}, "r2": {}},
-            n_relatives=2,
             fragmented={})
         assert found[0].verdict == "query_unique"
         assert found[0].confident
@@ -141,17 +137,36 @@ class TestPhenotypeSection:
         return "\n".join(out)
 
     def test_source_with_ast_reports_it(self):
-        text = self.section(
-            ast_known=True, cluster_isolates=4, ast_isolates=9,
-            relatives=[], relative_ast={"PDT1": {"ampicillin": "resistant"}})
+        text = self.section(pd=PdContext(
+            searched=True, ast_isolates=9,
+            cluster_of={f"PDT{i}": "PDS1" for i in range(4)},
+            relative_ast={"PDT1": {"ampicillin": "resistant"}}))
         assert "ast " in text
+        assert "matched clusters 0/4; group 9" in text
         assert "ampicillin" in text
 
     def test_source_with_ast_says_so_when_none_measured(self):
         # An empty AST column is a finding: nobody tested these isolates.
-        assert "ast " in self.section(ast_known=True)
+        assert "ast " in self.section(pd=PdContext(searched=True))
 
     def test_source_without_ast_says_nothing(self):
         # A local or AllTheBacteria run has no phenotypes to be missing,
         # so an empty section would only invite the wrong conclusion.
-        assert self.section(relative_ast={}) == ""
+        assert self.section() == ""
+
+
+class TestHedges:
+    """Which caveats the outputs act on."""
+
+    def test_query_s_caveat_sits_beside_the_relatives(self):
+        r = results(fragmented={"R1": "900 contigs > 500"},
+                    query_caveat="N50 3,000 < 25,000")
+        assert r.hedges == {"R1": "900 contigs > 500",
+                            "query": "N50 3,000 < 25,000"}
+
+    def test_show_all_acts_on_none_of_them(self):
+        # --show-all asserts every finding, so nothing is hedged; the
+        # caveats themselves are still there for the quality section.
+        r = results(fragmented={"R1": "900 contigs > 500"}, show_all=True)
+        assert r.hedges == {}
+        assert r.caveats["R1"] == "900 contigs > 500"

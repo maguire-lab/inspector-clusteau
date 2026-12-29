@@ -1,13 +1,14 @@
-"""Shared data model.
-
-Dataclasses for the records passed between modules, in place of the
-stringly-typed dicts the original script used.
-"""
+"""Shared data model: the records passed between modules."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+
+#: The name the query's own annotation goes under, wherever genomes are
+#: keyed by name. Relatives go under theirs: PD's target accession, ATB's
+#: sample accession, a local genome's file name.
+QUERY = "query"
 
 
 @dataclass(frozen=True)

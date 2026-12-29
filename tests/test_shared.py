@@ -6,7 +6,7 @@ from pathlib import Path
 
 from inspector_clusteau import shared
 from inspector_clusteau.models import Isolate, Relative
-from inspector_clusteau.shared import QueryResult
+from inspector_clusteau.report import Results
 from inspector_clusteau.sources import Neighbour
 
 
@@ -20,13 +20,13 @@ def relative(name: str) -> Neighbour:
         fasta=Path(f"/tmp/{name}.fna"))
 
 
-def query(name: str, relatives: list[str], *, elements=(),
-          caveat: str = "") -> QueryResult:
-    return QueryResult(
-        name=name, fasta=Path(f"/tmp/{name}.fna"), outdir=Path("/tmp"),
-        elements=frozenset(elements),
-        relatives=[relative(r) for r in relatives],
-        relative_elements={r: {} for r in relatives}, caveat=caveat)
+def query(name: str, relatives: list[str]) -> Results:
+    return Results(
+        query=Path(f"/tmp/{name}.fna"), outdir=Path("/tmp"),
+        group="a local collection", element_types=["AMR"],
+        query_elements={},
+        neighbours=[relative(r) for r in relatives],
+        relative_elements={r: {} for r in relatives})
 
 
 class TestGroups:

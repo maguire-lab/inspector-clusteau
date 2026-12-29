@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from inspector_clusteau import mge
+from inspector_clusteau import local, mge
 from inspector_clusteau.analysis import (
     ElementVerdict,
     indistinguishable,
@@ -17,22 +17,11 @@ from inspector_clusteau.analysis import (
     summarise_ast,
     verdicts,
 )
-from inspector_clusteau.constants import META_FIELDS, SUMMARY_FIELDS
-from inspector_clusteau.models import (
-    AmrElement,
-    Coverage,
-    GenomeMge,
-    MgeContext,
-    Relative,
-)
+from inspector_clusteau.models import QUERY, AmrElement, MgeContext, Relative
+from inspector_clusteau.sources import Neighbour, PdContext
 from inspector_clusteau.tsv import is_null, write_tsv
 
 log = logging.getLogger(__name__)
-
-AST_FIELDS = ("antibiotic", "relatives_tested", "relatives_R", "relatives_I",
-              "relatives_S", "relatives_pct_R", "clusters_tested",
-              "clusters_R", "clusters_I", "clusters_S", "clusters_pct_R",
-              "other")
 
 #: Subdirectories for everything that is not a headline output.
 AMR_DIR = "amr"
@@ -40,68 +29,97 @@ MGE_DIR = "mge"
 CONTIG_DIR = "contigs"
 PHYLO_DIR = "phylogeny"
 
+#: Isolate metadata reported per relative in summary.tsv, spelled as in
+#: PD's amr.metadata.tsv.
+META_FIELDS = (
+    "target_acc", "asm_acc", "biosample_acc", "bioproject_acc",
+    "scientific_name", "strain", "serovar", "collection_date",
+    "geo_loc_name", "host", "host_disease", "isolation_source",
+    "epi_type", "source_type", "outbreak", "collected_by", "sra_center",
+    "minsame", "mindiff",
+    "asm_level", "asm_stats_length_bp", "asm_stats_n_contig",
+    "asm_stats_contig_n50",
+    "number_drugs_resistant", "number_drugs_intermediate",
+    "number_drugs_susceptible", "number_drugs_tested",
+    "number_amr_genes", "number_core_amr_genes",
+    "AMR_genotypes", "AMR_genotypes_core", "stress_genotypes",
+    "virulence_genotypes", "AST_phenotypes", "computed_types",
+    "amrfinder_version", "refgene_db_version",
+)
+
+#: The metadata fields summarised in the report's context section.
+SUMMARY_FIELDS = (
+    "scientific_name", "serovar", "collection_date", "geo_loc_name",
+    "host", "host_disease", "isolation_source", "epi_type",
+    "source_type", "collected_by", "outbreak",
+)
+
 
 @dataclass
 class Results:
-    """Everything the report needs, assembled by the pipeline."""
+    """One query set against its relatives.
+
+    Assembled by the pipeline; the tables, the report, the figure and a
+    batch's shared figures are all written from it.
+    """
 
     query: Path
+    #: What the genomes compared against are called, and which sources
+    #: supplied them.
     group: str
-    metadata: Mapping[str, Mapping[str, str]]
-    query_elements: Mapping[str, AmrElement]
-    relative_elements: Mapping[str, Mapping[str, str]]
     element_types: Sequence[str]
-    relatives: Sequence[Relative] = ()
-    #: Which database the relatives came from, named in the report header.
-    source: str = "NCBI Pathogen Detection"
-    #: PD only: the run, the screen's coverage of the group, the ranked
-    #: list and the clusters stage 2 expanded. AllTheBacteria has no
-    #: clusters and no two-stage screen, so these stay empty there.
-    run: str = ""
-    coverage: Coverage | None = None
-    ranked: Sequence[Relative] = ()
-    expanded_clusters: Sequence[str] = ()
-    #: Whether a source that publishes AST was searched at all. Without
-    #: one, the phenotype section has nothing to say and is left out.
-    ast_known: bool = False
-    relative_ast: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
-    cluster_ast: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
-    cluster_of: Mapping[str, str] = field(default_factory=dict)
-    cluster_isolates: int = 0
-    ast_isolates: int = 0
-    tree: Path | None = None
-    figure: Path | None = None
-    #: Mobile-element context, empty unless --mge ran.
-    mge_diffs: Sequence[mge.ContextDiff] = ()
-    mge_contexts: Mapping[str, Mapping[str, MgeContext]] = field(
-        default_factory=dict)
-    mge_genomes: Mapping[str, GenomeMge] = field(default_factory=dict)
-    #: Why each MGE-annotated genome cannot be argued from by absence,
-    #: keyed as mge_contexts is (assembly accession, and "query").
-    mge_fragmented: Mapping[str, str] = field(default_factory=dict)
-    #: Relative target accession -> why its assembly cannot support an
-    #: argument from absence. Empty string for one that can.
+    #: The query's comparable elements, intrinsic ones already dropped.
+    query_elements: Mapping[str, AmrElement]
+    #: Per relative name, its comparable elements.
+    relative_elements: Mapping[str, Mapping[str, str]]
+    #: The relatives compared, closest first.
+    neighbours: Sequence[Neighbour] = ()
+    source: str = ""
+    #: Where the results go.
+    outdir: Path = Path()
+    #: Per relative name, why its assembly cannot support an argument from
+    #: absence; empty for one that can. `query_caveat` is the same for the
+    #: query.
     fragmented: Mapping[str, str] = field(default_factory=dict)
     query_caveat: str = ""
-    #: How the ANI column was arrived at, where that needs saying. A
-    #: pooled run re-measures every candidate onto one scale.
-    ani_note: str = ""
+    #: --show-all: report every finding as firm, and hide nothing.
     show_all: bool = False
-    #: Where the results went, so the file list can name what was written.
-    outdir: Path = Path()
-    #: Elements hidden as intrinsic, and how many isolates of the group
-    #: carry each. Empty under --show-all.
-    core_elements: Mapping[str, int] = field(default_factory=dict)
-    core_threshold: float = 0.0
-    group_isolates: int = 0
+    #: More than one source was asked, so ANI was re-measured for all.
+    pooled: bool = False
+    #: Clusters, AST and the group's core genes. Empty unless PD was asked.
+    pd: PdContext = field(default_factory=PdContext)
+    #: Mobile-element context. Empty unless --mge ran.
+    mge: mge.Findings = field(default_factory=mge.Findings)
+    #: PD's SNP bundle for the closest cluster, as placed in the results.
+    tree: Path | None = None
+    figure: Path | None = None
+
+    @property
+    def name(self) -> str:
+        """The query's name: its file's, less the extensions."""
+        return local.genome_name(self.query)
 
     @property
     def query_symbols(self) -> set[str]:
         return set(self.query_elements)
 
     @property
+    def relatives(self) -> list[Relative]:
+        return [n.relative for n in self.neighbours]
+
+    @property
     def types_label(self) -> str:
         return "/".join(sorted(self.element_types))
+
+    @property
+    def caveats(self) -> dict[str, str]:
+        """Per genome why it is fragmented, the query's under `QUERY`."""
+        return {**self.fragmented, QUERY: self.query_caveat}
+
+    @property
+    def hedges(self) -> dict[str, str]:
+        """The caveats the outputs act on: none at all under --show-all."""
+        return {} if self.show_all else self.caveats
 
 
 def _pct(value: float) -> str:
@@ -113,8 +131,10 @@ def _pct(value: float) -> str:
 # --------------------------------------------------------------------------
 
 def _relative_rows(r: Results) -> list[dict[str, object]]:
+    """One row of summary.tsv per relative."""
     rows = []
-    for relative in r.relatives:
+    for neighbour in r.neighbours:
+        relative = neighbour.relative
         target = relative.target_acc
         present = set(r.relative_elements.get(target, {}))
         row: dict[str, object] = {
@@ -132,32 +152,20 @@ def _relative_rows(r: Results) -> list[dict[str, object]]:
             "query_only": len(r.query_symbols - present),
             "relative_only": len(present - r.query_symbols),
             "jaccard": f"{jaccard(r.query_symbols, present):.3f}",
-            "has_ast": int(target in r.relative_ast),
+            "has_ast": int(target in r.pd.relative_ast),
         }
-        metadata = r.metadata.get(target, {})
         for name in META_FIELDS:
-            row.setdefault(name, metadata.get(name, ""))
+            row.setdefault(name, neighbour.row.get(name, ""))
         rows.append(row)
     return rows
 
 
-_RELATIVE_CORE = ("asm_acc", "target_acc", "PDS_acc", "stage", "source",
-                  "ANI", "ANI_distance", "AF_query", "AF_ref",
-                  "n_amr_elements",
-                  "shared_with_query", "query_only", "relative_only",
-                  "jaccard", "has_ast")
-_MATRIX_CORE = ("element_symbol", "in_query", "n_relatives_with", "type",
-                "subtype", "class", "subclass", "query_pct_identity",
-                "query_pct_coverage", "query_method")
-
-
-def _write_matrix(r: Results, verdict_list: Sequence[ElementVerdict],
-                  outdir: Path) -> None:
+def _write_matrix(r: Results, verdict_list: Sequence[ElementVerdict]) -> None:
     """Element x genome presence/absence (0/1)."""
     presence = []
     for verdict in sorted(verdict_list, key=lambda v: v.symbol):
         element = r.query_elements.get(verdict.symbol)
-        shared: dict[str, object] = {
+        row: dict[str, object] = {
             "element_symbol": verdict.symbol,
             "in_query": int(verdict.in_query),
             "n_relatives_with": verdict.n_relatives_with,
@@ -169,25 +177,27 @@ def _write_matrix(r: Results, verdict_list: Sequence[ElementVerdict],
             "query_pct_coverage": element.pct_coverage if element else "",
             "query_method": element.method if element else "",
         }
-        row = dict(shared)
         for relative in r.relatives:
             elements = r.relative_elements.get(relative.target_acc, {})
             row[relative.asm_acc] = int(verdict.symbol in elements)
         presence.append(row)
 
-    fields = list(_MATRIX_CORE) + [x.asm_acc for x in r.relatives]
-    write_tsv(outdir / "amr_matrix.tsv", fields, presence)
+    fields = ["element_symbol", "in_query", "n_relatives_with", "type",
+              "subtype", "class", "subclass", "query_pct_identity",
+              "query_pct_coverage", "query_method",
+              *(x.asm_acc for x in r.relatives)]
+    write_tsv(r.outdir / AMR_DIR / "amr_matrix.tsv", fields, presence)
 
 
-def _write_ast(r: Results, outdir: Path) -> None:
+def _write_ast(r: Results) -> None:
     """One AST table: measured phenotype per antibiotic, relatives first.
 
     Cluster columns give the same antibiotic across the relatives' whole
     clusters, usually a much larger sample, so a thin relative tally can be
     read in context.
     """
-    relatives = {t.antibiotic: t for t in summarise_ast(r.relative_ast)}
-    clusters = {t.antibiotic: t for t in summarise_ast(r.cluster_ast)}
+    relatives = {t.antibiotic: t for t in summarise_ast(r.pd.relative_ast)}
+    clusters = {t.antibiotic: t for t in summarise_ast(r.pd.cluster_ast)}
     if not relatives and not clusters:
         return
 
@@ -209,18 +219,31 @@ def _write_ast(r: Results, outdir: Path) -> None:
             "clusters_pct_R": _pct(clu.pct_resistant) if clu else "",
             "other": either.other_str if either else "",
         })
-    write_tsv(outdir / "ast_comparison.tsv", AST_FIELDS, rows)
+    write_tsv(r.outdir / "ast_comparison.tsv",
+              ("antibiotic", "relatives_tested", "relatives_R", "relatives_I",
+               "relatives_S", "relatives_pct_R", "clusters_tested",
+               "clusters_R", "clusters_I", "clusters_S", "clusters_pct_R",
+               "other"),
+              rows)
 
 
-def write_tables(r: Results, outdir: Path,
+def write_tables(r: Results, rows: Sequence[Mapping[str, object]],
                  verdict_list: Sequence[ElementVerdict]) -> None:
-    """Write every TSV, headline tables at the top level."""
+    """Write every TSV, headline tables at the top level.
+
+    `rows` is one summary row per relative, whose own keys are the
+    table's columns.
+    """
+    outdir = r.outdir
     write_tsv(outdir / "summary.tsv",
-              list(_RELATIVE_CORE) + [f for f in META_FIELDS
-                                      if f not in ("target_acc", "asm_acc")],
-              _relative_rows(r))
-    # One AMR comparison, carrying the annotation the qualifier matrix
-    # used to hold, so it reads without the matrix beside it.
+              ("asm_acc", "target_acc", "PDS_acc", "stage", "source", "ANI",
+               "ANI_distance", "AF_query", "AF_ref", "n_amr_elements",
+               "shared_with_query", "query_only", "relative_only", "jaccard",
+               "has_ast",
+               *(f for f in META_FIELDS if f not in ("target_acc", "asm_acc"))),
+              rows)
+    # One AMR comparison, carrying the element's class annotation, so it
+    # reads without the matrix beside it.
     write_tsv(outdir / "amr_comparison.tsv",
               ("element_symbol", "verdict", "confidence", "caveat",
                "in_query", "n_relatives_with", "n_relatives",
@@ -237,18 +260,18 @@ def write_tables(r: Results, outdir: Path,
                 "subtype": e.subtype if e else "",
                 "class": e.drug_class if e else "",
                 "subclass": e.subclass if e else ""} for v in verdict_list])
-    _write_ast(r, outdir)
-    _write_matrix(r, verdict_list, outdir / AMR_DIR)
-    _write_mge(r, outdir)
-    if r.core_elements:
+    _write_ast(r)
+    _write_matrix(r, verdict_list)
+    _write_mge(r)
+    if r.pd.core:
+        total = r.pd.group_isolates
         write_tsv(outdir / AMR_DIR / "core_elements.tsv",
                   ("element_symbol", "isolates_in_group", "group_isolates",
                    "pct_of_group"),
                   [{"element_symbol": symbol, "isolates_in_group": n,
-                    "group_isolates": r.group_isolates,
-                    "pct_of_group": _pct(100 * n / r.group_isolates
-                                         if r.group_isolates else 0)}
-                   for symbol, n in sorted(r.core_elements.items())])
+                    "group_isolates": total,
+                    "pct_of_group": _pct(100 * n / total if total else 0)}
+                   for symbol, n in sorted(r.pd.core.items())])
 
 
 # --------------------------------------------------------------------------
@@ -278,7 +301,7 @@ def _field(label: str, value: str, out: list[str], indent: int = 10) -> None:
 
 
 def _overview(r: Results, out: list[str]) -> None:
-    c = r.coverage
+    c = r.pd.coverage
     screened = ""
     if c is not None:
         screened = (f"{c.clusters_screened}/{c.clusters_available} clusters "
@@ -291,19 +314,21 @@ def _overview(r: Results, out: list[str]) -> None:
     _field("query", str(r.query), out)
     _field("source", r.source, out)
     # PD names an organism group and a run; ATB searches everything at once.
-    _field("group", f"{r.group} (PD run {r.run})" if r.run else r.group, out)
+    _field("group", f"{r.group} (PD run {r.pd.run})" if r.pd.run else r.group,
+           out)
     _field("elements", r.types_label, out)
     _field("screened", screened, out)
-    _field("expanded", ", ".join(r.expanded_clusters), out)
+    _field("expanded", ", ".join(r.pd.expanded_clusters), out)
 
 
 def _relatives(r: Results, rows: Sequence[Mapping[str, object]],
                out: list[str]) -> None:
     out.append("")
-    aligned = f" of {len(r.ranked)} aligned" if r.ranked else ""
+    aligned = f" of {len(r.pd.ranked)} aligned" if r.pd.ranked else ""
     out.append(f"relatives ({len(rows)}{aligned})")
-    if r.ani_note:
-        out.append(f"  {r.ani_note}")
+    if r.pooled:
+        out.append("  ANI re-measured with skani for every candidate, so one "
+                   "scale ranks the sources")
     # ATB ranks by sketch ANI and reports no alignment fraction, so the
     # column is shown only when something filled it in.
     has_af = any(float(str(row["AF_query"]) or 0) for row in rows)
@@ -382,22 +407,23 @@ def _genes(r: Results, rows: Sequence[Mapping[str, object]],
 
 def _phenotypes(r: Results, out: list[str]) -> None:
     """Measured AST for the relatives, summarised. No inference from genotype."""
-    if not r.ast_known:
+    pd = r.pd
+    if not pd.searched:
         # No source searched publishes phenotypes, so there is nothing to
         # report and nothing missing either.
         return
-    tallies = summarise_ast(r.relative_ast)
+    tallies = summarise_ast(pd.relative_ast)
     out.append("")
-    out.append(f"ast  relatives {len(r.relative_ast)}/{len(r.relatives)} "
-               f"tested; matched clusters {len(r.cluster_ast)}/"
-               f"{r.cluster_isolates}; group {r.ast_isolates}")
+    out.append(f"ast  relatives {len(pd.relative_ast)}/{len(r.neighbours)} "
+               f"tested; matched clusters {len(pd.cluster_ast)}/"
+               f"{len(pd.cluster_of)}; group {pd.ast_isolates}")
 
     if not tallies:
         out.append("  no relative has measured AST (PD AST is dense only for "
                    "NARMS groups: Salmonella, Campylobacter, E. coli)")
-        if r.cluster_ast:
-            out.append(f"  {len(r.cluster_ast)} isolates in the matched "
-                       f"clusters do: see ast_summary_clusters.tsv")
+        if pd.cluster_ast:
+            out.append(f"  {len(pd.cluster_ast)} isolates in the matched "
+                       f"clusters do: see ast_comparison.tsv")
         return
 
     called = [t for t in tallies if t.resistant or t.intermediate]
@@ -415,11 +441,11 @@ def _phenotypes(r: Results, out: list[str]) -> None:
         out += [f"    {line}" for line in wrapped[1:]]
 
 
-def _write_mge(r: Results, outdir: Path) -> None:
+def _write_mge(r: Results) -> None:
     """The MGE comparison at the top, the evidence behind it nested."""
-    if not r.mge_genomes:
+    if not r.mge.genomes:
         return
-    write_tsv(outdir / "mge_comparison.tsv",
+    write_tsv(r.outdir / "mge_comparison.tsv",
               ("element_symbol", "query_context", "relative_contexts",
                "n_relatives_with_gene", "n_relatives_annotated", "verdict",
                "what_changed", "caveat"),
@@ -429,9 +455,9 @@ def _write_mge(r: Results, outdir: Path) -> None:
                 "n_relatives_annotated": d.relatives_compared,
                 "verdict": d.verdict, "what_changed": d.note,
                 "caveat": d.caveat}
-               for d in r.mge_diffs])
+               for d in r.mge.diffs])
 
-    nested = outdir / MGE_DIR
+    nested = r.outdir / MGE_DIR
     write_tsv(nested / "amr_mge_context.tsv",
               ("genome", "element_symbol", "contig", "replicon", "mge_class",
                "recombinase_subfamily", "distance_bp"),
@@ -439,7 +465,7 @@ def _write_mge(r: Results, outdir: Path) -> None:
                 "contig": c.contig, "replicon": c.replicon,
                 "mge_class": c.mge_class, "recombinase_subfamily": c.subfamily,
                 "distance_bp": c.distance if c.distance >= 0 else ""}
-               for found in r.mge_contexts.values()
+               for found in r.mge.contexts.values()
                for c in sorted(found.values(), key=lambda c: c.symbol)])
     write_tsv(nested / "recombinases.tsv",
               ("genome", "protein", "contig", "start", "stop", "subfamily",
@@ -450,30 +476,16 @@ def _write_mge(r: Results, outdir: Path) -> None:
                 "mge_basis": h.basis,
                 # Every type this subfamily could belong to, not just the
                 # one the comparison keys on.
-                "mge_types": "|".join(mge.mge_types(h.subfamily)),
+                "mge_types": "|".join(mge.rules_for(h.subfamily).types),
                 "profile": h.model, "score": f"{h.score:.1f}"}
-               for g in r.mge_genomes.values() for h in g.recombinases])
+               for g in r.mge.genomes.values() for h in g.recombinases])
     write_tsv(nested / "replicons.tsv",
               ("genome", "contig", "length_bp", "kind", "basis"),
               [{"genome": g.accession, "contig": p.name, "length_bp": p.length,
                 "kind": p.kind, "basis": p.basis}
-               for g in r.mge_genomes.values()
+               for g in r.mge.genomes.values()
                for p in g.replicons.values()
                if p.kind != "unplaced"])
-
-
-#: How each subfamily's enzyme class reads in the report.
-_ENZYME_NAMES = {
-    "huh_y1": "HUH relaxase/transposase",
-    "huh_y2": "HUH relaxase/transposase",
-    "ser_tn": "serine recombinase",
-    "ser_ce": "serine recombinase",
-    "ser_lsr": "serine recombinase (large)",
-    "tyr_rec": "tyrosine recombinase",
-    "dde_tnp": "DDE transposase",
-    "intI": "integron integrase",
-    "cas1": "cas1",
-}
 
 
 def _recombinase_types(r: Results, out: list[str]) -> None:
@@ -488,11 +500,11 @@ def _recombinase_types(r: Results, out: list[str]) -> None:
     found: Counter[str] = Counter()
     in_query: Counter[str] = Counter()
     basis: dict[str, Counter[str]] = {}
-    for name, genome in r.mge_genomes.items():
+    for name, genome in r.mge.genomes.items():
         for hit in genome.recombinases:
             found[hit.subfamily] += 1
             basis.setdefault(hit.subfamily, Counter())[hit.mge_class] += 1
-            if name == "query":
+            if name == QUERY:
                 in_query[hit.subfamily] += 1
     if not found:
         return
@@ -506,7 +518,7 @@ def _recombinase_types(r: Results, out: list[str]) -> None:
         shown = ", ".join(
             f"{kind} x{n}" if n > 1 else kind
             for kind, n in classes.most_common())
-        enzyme = _ENZYME_NAMES.get(subfamily, "recombinase")
+        enzyme = mge.rules_for(subfamily).enzyme
         here = f", {in_query[subfamily]} in the query" if in_query[subfamily] \
             else ""
         out.append(f"    {subfamily:<{width}}  {enzyme}"
@@ -520,7 +532,7 @@ def _recombinase_types(r: Results, out: list[str]) -> None:
         out.append("    element around it is not established here.")
 
     markers: Counter[str] = Counter()
-    for genome in r.mge_genomes.values():
+    for genome in r.mge.genomes.values():
         for found_marker in genome.markers:
             markers[found_marker.kind] += 1
     if markers:
@@ -538,8 +550,8 @@ def _potential_mges(r: Results, out: list[str]) -> None:
     replicon. Inference, not observation: no element boundary is resolved,
     so this says the pieces co-occur, not that they are one element.
     """
-    query = r.mge_contexts.get("query", {})
-    query_genome = r.mge_genomes.get("query")
+    query = r.mge.contexts.get(QUERY, {})
+    query_genome = r.mge.genomes.get(QUERY)
     query_hits = {h.protein: h for h in query_genome.recombinases} \
         if query_genome else {}
     groups: dict[tuple[str, str], list[MgeContext]] = {}
@@ -554,7 +566,7 @@ def _potential_mges(r: Results, out: list[str]) -> None:
                    "recombinase, so no potential MGE is proposed")
         return
 
-    relatives = [name for name in r.mge_contexts if name != "query"]
+    relatives = [name for name in r.mge.contexts if name != QUERY]
     out.append("")
     out.append(f"  potential MGEs in the query ({len(groups)}), and whether "
                f"the {len(relatives)} annotated")
@@ -579,7 +591,7 @@ def _potential_mges(r: Results, out: list[str]) -> None:
 
         same, partial, absent, unsure = [], [], [], []
         for name in relatives:
-            theirs = r.mge_contexts.get(name, {})
+            theirs = r.mge.contexts.get(name, {})
             with_same = [g for g in genes
                          if g in theirs
                          and theirs[g].recombinase
@@ -587,7 +599,7 @@ def _potential_mges(r: Results, out: list[str]) -> None:
                          == mge.association(first)]
             if len(with_same) == len(genes):
                 same.append(name)          # a presence; always trustworthy
-            elif r.mge_fragmented.get(name) and not r.show_all:
+            elif r.hedges.get(name):
                 # Its contigs are too short to place a gene on a replicon
                 # or to show what flanks it, so a missing association here
                 # is as likely to be a gap in the assembly as a real
@@ -615,16 +627,16 @@ def _potential_mges(r: Results, out: list[str]) -> None:
 
 def _mobile(r: Results, out: list[str]) -> None:
     """What sits beside the query's AMR genes, and whether that is unusual."""
-    if not r.mge_genomes:
+    if not r.mge.genomes:
         return
-    annotated = len(r.mge_contexts) - 1   # the query is in there too
-    hits = sum(len(g.recombinases) for g in r.mge_genomes.values())
+    annotated = len(r.mge.contexts) - 1   # the query is in there too
+    hits = sum(len(g.recombinases) for g in r.mge.genomes.values())
     out.append("")
     # How near a recombinase has to be depends on what it is, so the
     # distances are spelled out rather than summarised as one number.
     reach = ("window by element type: "
-             f"{mge.SUBFAMILY_WINDOWS['dde_tnp'] // 1000} kb IS/Tn, "
-             f"{mge.SUBFAMILY_WINDOWS['intI'] // 1000} kb integron "
+             f"{mge.SUBFAMILIES['dde_tnp'].window // 1000} kb IS/Tn, "
+             f"{mge.SUBFAMILIES['intI'].window // 1000} kb integron "
              f"and conjugative, {mge.DEFAULT_WINDOW // 1000} kb else")
     out.append(f"mobile-element context ({reach})")
     out.append(f"  {hits} recombinase hits across the query and {annotated} "
@@ -633,9 +645,9 @@ def _mobile(r: Results, out: list[str]) -> None:
     _recombinase_types(r, out)
     _potential_mges(r, out)
 
-    changed = [d for d in r.mge_diffs if d.verdict == "different"]
-    only = [d for d in r.mge_diffs if d.verdict == "query only"]
-    unsure = [d for d in r.mge_diffs if d.verdict == "inconclusive"]
+    changed = [d for d in r.mge.diffs if d.verdict == "different"]
+    only = [d for d in r.mge.diffs if d.verdict == "query only"]
+    unsure = [d for d in r.mge.diffs if d.verdict == "inconclusive"]
     if changed:
         out.append("")
         out.append("  AMR genes whose context differs from the relatives'")
@@ -672,19 +684,20 @@ def _mobile(r: Results, out: list[str]) -> None:
 
 def _core(r: Results, out: list[str]) -> None:
     """Say what was left out, so it is hidden rather than lost."""
-    if not r.core_elements:
+    core, total = r.pd.core, r.pd.group_isolates
+    if not core:
         return
     out.append("")
-    out.append(f"intrinsic elements hidden ({len(r.core_elements)})")
-    out.append(f"  carried by >={r.core_threshold:.0%} of the "
-               f"{r.group_isolates:,} isolates in this organism group, so "
+    out.append(f"intrinsic elements hidden ({len(core)})")
+    out.append(f"  carried by >={r.pd.core_threshold:.0%} of the "
+               f"{total:,} isolates in this organism group, so "
                f"they say")
     out.append("  nothing about this isolate. --show-all keeps them; "
                "they are listed in")
     out.append(f"  {AMR_DIR}/core_elements.tsv and remain in the raw "
                "AMRFinderPlus output.")
-    for symbol, n in sorted(r.core_elements.items()):
-        share = n / r.group_isolates if r.group_isolates else 0
+    for symbol, n in sorted(core.items()):
+        share = n / total if total else 0
         out.append(f"    {symbol:<22} {n:>9,} isolates  {share:.1%}")
 
 
@@ -718,9 +731,9 @@ def _confidence(r: Results, out: list[str]) -> None:
 
 def _files(r: Results, out: list[str]) -> None:
     top = ["report.txt", "summary.tsv", "amr_comparison.tsv"]
-    if r.relative_ast or r.cluster_ast:
+    if r.pd.relative_ast or r.pd.cluster_ast:
         top.append("ast_comparison.tsv")
-    if r.mge_genomes:
+    if r.mge.genomes:
         top.append("mge_comparison.tsv")
     if r.figure:
         top.append("phylogeny.png")
@@ -728,9 +741,9 @@ def _files(r: Results, out: list[str]) -> None:
             top.append("phylogeny_changes.png")
 
     nested = [f"{AMR_DIR}/amr_matrix.tsv", f"{AMR_DIR}/query_amrfinder.tsv"]
-    if r.core_elements:
+    if r.pd.core:
         nested.append(f"{AMR_DIR}/core_elements.tsv")
-    if r.mge_genomes:
+    if r.mge.genomes:
         nested += [f"{MGE_DIR}/amr_mge_context.tsv",
                    f"{MGE_DIR}/recombinases.tsv", f"{MGE_DIR}/replicons.tsv"]
         nested += [f"{CONTIG_DIR}/{name}" for name in
@@ -749,13 +762,14 @@ def _files(r: Results, out: list[str]) -> None:
     out += [f"  {name}" for name in textwrap.wrap(" ".join(nested), width=74)]
 
 
-def write(r: Results, outdir: Path) -> str:
-    """Write every output file and return the plain-text report."""
+def write(r: Results) -> str:
+    """Write the tables and report.txt, and return the report's text."""
+    outdir = r.outdir
     outdir.mkdir(parents=True, exist_ok=True)
     verdict_list = verdicts(r.query_symbols, r.relative_elements,
-                            len(r.relatives), r.fragmented, r.query_caveat)
-    write_tables(r, outdir, verdict_list)
+                            r.fragmented, r.query_caveat)
     rows = _relative_rows(r)
+    write_tables(r, rows, verdict_list)
 
     out: list[str] = []
     _overview(r, out)

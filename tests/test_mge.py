@@ -353,8 +353,9 @@ class TestProfiles:
         assert prof.cutoffs == pytest.approx({"huh_y2": 50.42,
                                               "DDE_Tnp_1": 23.0,
                                               "TerL_ATPase": 21.0})
-        # The marker is flagged as such; the transposase is not.
-        assert prof.markers == {"TerL_ATPase"}
+        # The marker is flagged as such, with the element it implies; the
+        # transposase is not.
+        assert prof.markers == {"TerL_ATPase": "phage"}
         assert prof.digest
         assert len(prof.paths) == 3
 
@@ -499,24 +500,30 @@ class TestCallingGenes:
 class TestSubfamilyMap:
     def test_every_profile_proMGE_ships_is_mapped(self):
         assert {"huh_y1", "huh_y2", "c1_n1ser", "c2_n1ser", "c3_n1ser",
-                "Casposons"} <= set(mge.SUBFAMILIES)
+                "Casposons"} <= set(mge.PROFILE_SUBFAMILY)
 
     def test_every_added_profile_is_mapped_too(self):
         # A profile searched but unmapped would be reported under its raw
         # Pfam name as "Unclassified", which is how a silent gap in the
         # map would look in the output.
         added = {name for name, _ in mge.PFAM_ENZYMES.values()}
-        assert added <= set(mge.SUBFAMILIES)
-        assert mge.INTI_PROFILE in mge.SUBFAMILIES
+        assert added <= set(mge.PROFILE_SUBFAMILY)
+        assert mge.INTI_PROFILE in mge.PROFILE_SUBFAMILY
+
+    def test_every_mapped_subfamily_has_its_rules(self):
+        # A subfamily named by the map but missing from the table would
+        # fall back to the rules for an unknown one, without a word.
+        assert set(mge.PROFILE_SUBFAMILY.values()) == set(mge.SUBFAMILIES)
 
     def test_markers_are_not_in_the_subfamily_map(self):
         # Markers are evidence about elements, not mobility genes, and
         # must never be reported as recombinases.
         for name, _ in mge.PFAM_MARKERS.values():
-            assert name not in mge.SUBFAMILIES
+            assert name not in mge.PROFILE_SUBFAMILY
 
     def test_relaxases_and_ce_recombinases_mark_plasmids(self):
-        assert set(mge._PLASMID_MARKERS) == {"huh_y1", "huh_y2", "ser_ce"}
+        assert {name for name, rules in mge.SUBFAMILIES.items()
+                if rules.marks_plasmid} == {"huh_y1", "huh_y2", "ser_ce"}
 
 
 def hit(contig, subfamily, start=100):
@@ -705,60 +712,41 @@ class TestOrderColumns:
         assert mge.order_columns(cols, ctx) == ["a"]
 
 
-class TestMgeTypes:
+class TestSubfamilyRules:
     """proMGE's recombinase subfamily -> MGE type associations."""
 
     def test_single_type_subfamily(self):
-        assert mge.mge_types("ser_tn") == ("IS_Tn",)
+        assert mge.rules_for("ser_tn").types == ("IS_Tn",)
 
     def test_shared_subfamily_keeps_both_possibilities(self):
         # proMGE separates CE from mobility island by conjugation
-        # machinery in the neighbourhood, which this tool does not seek.
-        assert mge.mge_types("ser_ce") == ("Conjugative_element",
-                                           "Mobility_island")
-        assert mge.mge_types("ser_lsr") == ("Phage", "Phage_like")
+        # machinery in the neighbourhood, which the enzyme cannot show.
+        assert mge.rules_for("ser_ce").types == ("Conjugative_element",
+                                                 "Mobility_island")
+        assert mge.rules_for("ser_lsr").types == ("Phage", "Phage_like")
 
-    def test_single_type_subfamily_is_classed_by_its_enzyme(self):
-        # Where a subfamily has one possible type the enzyme settles it,
-        # and that type is the class comparisons key on.
-        for subfamily, mge_class in mge.SUBFAMILIES.values():
-            types = mge.mge_types(subfamily)
-            assert types, f"{subfamily} has no MGE types"
-            if len(types) == 1:
-                assert mge_class == types[0]
-                assert subfamily in mge.SETTLED_BY_ENZYME
+    def test_every_subfamily_has_a_type(self):
+        for name, rules in mge.SUBFAMILIES.items():
+            assert rules.types, f"{name} has no MGE types"
 
-    def test_multi_type_subfamily_claims_nothing(self):
-        # These are the hits V2 showed the old map got wrong; they carry
-        # no type until classify() finds marker evidence for one.
-        for subfamily, mge_class in mge.SUBFAMILIES.values():
-            if len(mge.mge_types(subfamily)) > 1:
-                assert mge_class == mge.UNRESOLVED
-                assert subfamily not in mge.SETTLED_BY_ENZYME
+    def test_only_a_single_type_is_settled_by_the_enzyme(self):
+        # Where a subfamily has one possible type the enzyme settles it.
+        # The rest are the hits V2 showed the old map got wrong; they
+        # carry no type until classify() finds marker evidence for one.
+        needs_context = {name for name, rules in mge.SUBFAMILIES.items()
+                         if not rules.settled}
+        assert needs_context == {"ser_ce", "ser_lsr", "tyr_rec"}
 
-    def test_subfamilies_needing_context_are_ambiguous(self):
-        needs = {sf for sf in mge.SUBFAMILY_TYPES
-                 if sf not in mge.SETTLED_BY_ENZYME}
-        assert needs == {"ser_ce", "ser_lsr", "tyr_rec"}
+    def test_is_and_transposon_enzymes_are_told_apart(self):
+        assert {name for name, rules in mge.SUBFAMILIES.items()
+                if rules.is_tn} == {"huh_y1", "huh_y2", "ser_tn", "dde_tnp"}
 
-    def test_unknown_subfamily_has_no_types(self):
-        assert mge.mge_types("not_a_subfamily") == ()
-
-
-class TestCellular:
-    """Host recombinases are not mobile-element evidence."""
-
-    def test_none_of_the_shipped_profiles_is_cellular(self):
-        for subfamily, _ in mge.SUBFAMILIES.values():
-            assert not mge.is_cellular(subfamily)
-
-    def test_cellular_subfamily_is_recognised(self, monkeypatch):
-        monkeypatch.setitem(mge.SUBFAMILY_TYPES, "xer", (mge.CELLULAR,))
-        assert mge.is_cellular("xer")
-
-    def test_unknown_subfamily_is_not_called_cellular(self):
-        # No information is not the same as "host function".
-        assert not mge.is_cellular("not_a_subfamily")
+    def test_unknown_subfamily_claims_nothing(self):
+        rules = mge.rules_for("not_a_subfamily")
+        assert rules.types == ()
+        assert not rules.settled
+        assert not rules.marks_plasmid
+        assert rules.window == mge.DEFAULT_WINDOW
 
 
 class TestRecombinaseIdentity:
@@ -893,17 +881,18 @@ class TestChoosingBetweenProfilesThatHitOneProtein:
         # it outscores intI_Cterm on an integron integrase. Taking the
         # better score reported every integron as an unidentified
         # tyrosine recombinase.
-        assert (mge.SUBFAMILY_SPECIFICITY["intI"]
-                > mge.SUBFAMILY_SPECIFICITY["tyr_rec"])
+        assert (mge.rules_for("intI").specificity
+                > mge.rules_for("tyr_rec").specificity)
 
     def test_family_level_call_beats_the_bare_domain(self):
-        for subfamily in ("dde_tnp", "huh_y1", "ser_ce"):
-            assert (mge.SUBFAMILY_SPECIFICITY.get(subfamily,
-                                                  mge.DEFAULT_SPECIFICITY)
-                    > mge.SUBFAMILY_SPECIFICITY["tyr_rec"])
+        for subfamily in ("dde_tnp", "huh_y1", "ser_ce", "unmapped_profile"):
+            assert (mge.rules_for(subfamily).specificity
+                    > mge.rules_for("tyr_rec").specificity)
 
     def test_nothing_outranks_the_integron_model(self):
-        assert mge.SUBFAMILY_SPECIFICITY["intI"] > mge.DEFAULT_SPECIFICITY
+        top = max(rules.specificity for rules in mge.SUBFAMILIES.values())
+        assert [name for name, rules in mge.SUBFAMILIES.items()
+                if rules.specificity == top] == ["intI"]
 
 
 def transposase(start, stop, *, contig="c1", model="DDE_Tnp_1"):

@@ -10,13 +10,10 @@ import pytest
 from inspector_clusteau import artifacts
 
 
-@pytest.fixture(autouse=True)
-def _clear_tallies():
-    artifacts.reused.clear()
-    artifacts.computed.clear()
-    yield
-    artifacts.reused.clear()
-    artifacts.computed.clear()
+@pytest.fixture
+def store(tmp_path):
+    """One run's store, as the pipeline makes it."""
+    return artifacts.Store(tmp_path)
 
 
 def genome(tmp_path, name, text):
@@ -49,7 +46,20 @@ class TestKey:
         assert artifacts.key(["a", "b"]) == artifacts.key(["a", "b"])
 
 
-class TestCachedRun:
+class TestStore:
+    def test_output_lives_under_the_cache(self, store, tmp_path):
+        out = store.run("tool", "k", ".tsv", lambda dest: dest.write_text("x"))
+        assert out.parent == tmp_path / artifacts.STORE / "tool"
+
+    def test_each_run_counts_from_nothing(self, tmp_path):
+        # The tallies belong to a run, not to the process: a second store
+        # over the same directory reuses the files and starts its own count.
+        produce = lambda dest: dest.write_text("x")  # noqa: E731
+        artifacts.Store(tmp_path).run("tool", "k", ".tsv", produce)
+        again = artifacts.Store(tmp_path)
+        again.run("tool", "k", ".tsv", produce)
+        assert again.summary() == "tool 1/1"
+
     def _counting(self, text="out"):
         calls = []
 
@@ -58,74 +68,73 @@ class TestCachedRun:
             dest.write_text(text)
         return produce, calls
 
-    def test_first_call_produces(self, tmp_path):
+    def test_first_call_produces(self, store):
         produce, calls = self._counting()
-        out = artifacts.cached_run(tmp_path, "tool", "k1", ".tsv", produce)
+        out = store.run("tool", "k1", ".tsv", produce)
         assert len(calls) == 1
         assert out.read_text() == "out"
-        assert artifacts.computed["tool"] == 1
+        assert store.computed["tool"] == 1
 
-    def test_second_call_reuses(self, tmp_path):
+    def test_second_call_reuses(self, store):
         produce, calls = self._counting()
-        first = artifacts.cached_run(tmp_path, "tool", "k1", ".tsv", produce)
-        second = artifacts.cached_run(tmp_path, "tool", "k1", ".tsv", produce)
+        first = store.run("tool", "k1", ".tsv", produce)
+        second = store.run("tool", "k1", ".tsv", produce)
         assert len(calls) == 1          # not run again
         assert first == second
-        assert artifacts.reused["tool"] == 1
+        assert store.reused["tool"] == 1
 
-    def test_different_key_is_a_different_entry(self, tmp_path):
+    def test_different_key_is_a_different_entry(self, store):
         produce, calls = self._counting()
-        artifacts.cached_run(tmp_path, "tool", "k1", ".tsv", produce)
-        artifacts.cached_run(tmp_path, "tool", "k2", ".tsv", produce)
+        store.run("tool", "k1", ".tsv", produce)
+        store.run("tool", "k2", ".tsv", produce)
         assert len(calls) == 2
 
-    def test_tools_do_not_share_a_namespace(self, tmp_path):
+    def test_tools_do_not_share_a_namespace(self, store):
         produce, calls = self._counting()
-        artifacts.cached_run(tmp_path, "one", "k", ".tsv", produce)
-        artifacts.cached_run(tmp_path, "two", "k", ".tsv", produce)
+        store.run("one", "k", ".tsv", produce)
+        store.run("two", "k", ".tsv", produce)
         assert len(calls) == 2
 
-    def test_empty_result_is_not_trusted(self, tmp_path):
+    def test_empty_result_is_not_trusted(self, store):
         # A tool that wrote nothing should be re-run, not cached as empty.
         empty, _ = self._counting(text="")
-        artifacts.cached_run(tmp_path, "tool", "k", ".tsv", empty)
+        store.run("tool", "k", ".tsv", empty)
         produce, calls = self._counting()
-        artifacts.cached_run(tmp_path, "tool", "k", ".tsv", produce)
+        store.run("tool", "k", ".tsv", produce)
         assert len(calls) == 1
 
-    def test_failed_run_leaves_nothing_behind(self, tmp_path):
+    def test_failed_run_leaves_nothing_behind(self, store):
         def explode(dest):
             dest.write_text("half")
             raise RuntimeError("tool died")
 
         with pytest.raises(RuntimeError):
-            artifacts.cached_run(tmp_path, "tool", "k", ".tsv", explode)
+            store.run("tool", "k", ".tsv", explode)
         # The next run must not read the half-written file.
         produce, calls = self._counting()
-        out = artifacts.cached_run(tmp_path, "tool", "k", ".tsv", produce)
+        out = store.run("tool", "k", ".tsv", produce)
         assert len(calls) == 1
         assert out.read_text() == "out"
 
 
 class TestSummary:
-    def test_nothing_reused_says_nothing(self, tmp_path):
+    def test_nothing_reused_says_nothing(self, store):
         produce = lambda dest: dest.write_text("x")  # noqa: E731
-        artifacts.cached_run(tmp_path, "tool", "k", ".tsv", produce)
-        assert artifacts.summary() == ""
+        store.run("tool", "k", ".tsv", produce)
+        assert store.summary() == ""
 
-    def test_counts_are_out_of_the_total(self, tmp_path):
+    def test_counts_are_out_of_the_total(self, store):
         produce = lambda dest: dest.write_text("x")  # noqa: E731
-        artifacts.cached_run(tmp_path, "tool", "k", ".tsv", produce)
-        artifacts.cached_run(tmp_path, "tool", "k", ".tsv", produce)
-        artifacts.cached_run(tmp_path, "tool", "other", ".tsv", produce)
-        assert artifacts.summary() == "tool 1/3"
-
+        store.run("tool", "k", ".tsv", produce)
+        store.run("tool", "k", ".tsv", produce)
+        store.run("tool", "other", ".tsv", produce)
+        assert store.summary() == "tool 1/3"
 
 
 class TestConcurrentCalls:
     """Genomes are annotated at once, so the store is reached in parallel."""
 
-    def test_one_key_wanted_at_once_is_produced_once(self, tmp_path):
+    def test_one_key_wanted_at_once_is_produced_once(self, store):
         # A query can be in the database it is searched against, so two
         # genomes in one run can be the same assembly and reach the same
         # key together. Without a lock both would do the work and race to
@@ -140,28 +149,28 @@ class TestConcurrentCalls:
 
         with ThreadPoolExecutor(8) as pool:
             results = list(pool.map(
-                lambda _: artifacts.cached_run(tmp_path, "tool", "same",
+                lambda _: store.run("tool", "same",
                                                ".tsv", produce),
                 range(8)))
         assert len(calls) == 1
         assert {r.read_text() for r in results} == {"out"}
         assert len(set(results)) == 1
 
-    def test_tallies_add_up_under_contention(self, tmp_path):
+    def test_tallies_add_up_under_contention(self, store):
         def produce(dest):
             dest.write_text("out")
 
         with ThreadPoolExecutor(8) as pool:
             list(pool.map(
-                lambda i: artifacts.cached_run(tmp_path, "tool", f"k{i % 4}",
+                lambda i: store.run("tool", f"k{i % 4}",
                                                ".tsv", produce),
                 range(64)))
         # Four distinct keys produced once each, the rest reused, and no
         # increment lost to a read-modify-write race.
-        assert artifacts.computed["tool"] == 4
-        assert artifacts.reused["tool"] == 60
+        assert store.computed["tool"] == 4
+        assert store.reused["tool"] == 60
 
-    def test_different_keys_do_not_block_each_other(self, tmp_path):
+    def test_different_keys_do_not_block_each_other(self, store):
         # A lock per key, not one lock over the store: eight distinct keys
         # must be able to produce at the same time, or annotation would be
         # serialised by the cache rather than by the CPU.
@@ -173,17 +182,16 @@ class TestConcurrentCalls:
 
         with ThreadPoolExecutor(8) as pool:
             results = list(pool.map(
-                lambda i: artifacts.cached_run(tmp_path, "tool", f"k{i}",
+                lambda i: store.run("tool", f"k{i}",
                                                ".tsv", produce),
                 range(8)))
         assert len(set(results)) == 8
 
-    def test_failure_leaves_no_partial_behind(self, tmp_path):
+    def test_failure_leaves_no_partial_behind(self, store):
         def produce(dest):
             dest.write_text("half")
             raise RuntimeError("tool died")
 
         with pytest.raises(RuntimeError):
-            artifacts.cached_run(tmp_path, "tool", "k1", ".tsv", produce)
-        store = tmp_path / artifacts.STORE / "tool"
-        assert list(store.iterdir()) == []
+            store.run("tool", "k1", ".tsv", produce)
+        assert list((store.dir / "tool").iterdir()) == []

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from inspector_clusteau import amr, catalog
-from inspector_clusteau.cli import differing_columns
 from inspector_clusteau.models import AmrElement
+from inspector_clusteau.pipeline import differing_columns
 from inspector_clusteau.sources import relative_genotypes
 
 KNOWN = {"qacE": "BIOCIDE", "qac": "BIOCIDE", "qacC": "BIOCIDE",

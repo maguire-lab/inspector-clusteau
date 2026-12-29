@@ -5,16 +5,28 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from inspector_clusteau import artifacts
+from inspector_clusteau import artifacts, tools
 from inspector_clusteau.errors import ExternalToolError
 from inspector_clusteau.models import AmrElement
 from inspector_clusteau.tsv import read_rows
 
 log = logging.getLogger(__name__)
+
+#: The subtypes of AMRFinderPlus's STRESS type. Selectable on their own, so
+#: biocide resistance can be compared without dragging in metal, heat and
+#: acid tolerance.
+STRESS_SUBTYPES = ("BIOCIDE", "METAL", "HEAT", "ACID")
+
+#: What `--element-types` accepts: AMRFinderPlus's types, then the STRESS
+#: subtypes.
+ELEMENT_TYPES = ("AMR", "STRESS", "VIRULENCE", *STRESS_SUBTYPES)
+
+#: Compared by default: acquired resistance, and the biocide genes that
+#: travel with it on the same elements.
+DEFAULT_ELEMENT_TYPES = ("AMR", "BIOCIDE")
 
 #: AMRFinderPlus renamed its columns at version 4; accept either spelling.
 _COLUMNS: dict[str, tuple[str, ...]] = {
@@ -34,7 +46,6 @@ _COLUMNS: dict[str, tuple[str, ...]] = {
 }
 
 
-
 def _text(row: Mapping[str, str], names: tuple[str, ...]) -> str:
     return (next((row[n] for n in names if n in row), "") or "").strip()
 
@@ -52,43 +63,38 @@ def _element(row: Mapping[str, str]) -> AmrElement:
                       stop=_coord(row, "Stop"))
 
 
-def run(query: Path, outdir: Path, *,
+def run(fasta: Path, outdir: Path, *,
         threads: int = 8, organism: str | None = None,
         database: str | None = None,
         extra_args: Sequence[str] = (),
         label: str = "the query",
-        cache: Path | None = None) -> list[AmrElement]:
+        store: artifacts.Store | None = None) -> list[AmrElement]:
     """Run AMRFinderPlus on a nucleotide FASTA and parse the results.
 
-    `label` names the genome in the log; relatives come through here too once
-    mobile-element context is wanted. With `cache`, output for a genome
-    already annotated by the same tool, database and settings is read back
-    instead of recomputed.
+    The raw table is left in `outdir` as `query_amrfinder.tsv`. `label`
+    names the genome in the log, since relatives come through here as well
+    as the query. With `store`, output for a genome already annotated by
+    the same tool, database and settings is read back instead of
+    recomputed.
     """
     outdir.mkdir(parents=True, exist_ok=True)
     out = outdir / "query_amrfinder.tsv"
 
-    env = dict(os.environ)
-    if database:
-        env["AMRFINDER_DB"] = database
-
     def produce(dest: Path) -> None:
-        cmd = ["amrfinder", "-n", str(query.resolve()), "--plus",
+        cmd = ["amrfinder", "-n", str(fasta.resolve()), "--plus",
                "--threads", str(threads), "-o", str(dest)]
+        env = dict(os.environ)
         if organism:
             cmd += ["--organism", organism]
         if database:
             cmd += ["-d", database]
+            env["AMRFINDER_DB"] = database
         cmd += list(extra_args)
         log.info("amrfinder: annotating %s%s", label,
                  f" (--organism {organism})" if organism else "")
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True,
-                                  env=env, check=False)
-        except FileNotFoundError as exc:
-            raise ExternalToolError(
-                "amrfinder not found on PATH; `pixi install` provides it, or "
-                "`conda install -c bioconda ncbi-amrfinderplus`") from exc
+        proc = tools.run(cmd, env=env, install=(
+            "`pixi install` provides it, or "
+            "`conda install -c bioconda ncbi-amrfinderplus`"))
         if proc.returncode != 0:
             raise ExternalToolError(
                 f"AMRFinderPlus failed:\n{proc.stderr.strip()}\n\n"
@@ -96,18 +102,17 @@ def run(query: Path, outdir: Path, *,
                 f"the AMRFINDER_DB environment variable) to the data/latest "
                 f"directory.")
 
-    if cache is None:
+    if store is None:
         produce(out)
     else:
-        stored = artifacts.cached_run(
-            cache, "amrfinder",
+        stored = store.run(
+            "amrfinder",
             artifacts.key([
-                artifacts.digest(query),
+                artifacts.digest(fasta),
                 artifacts.tool_version("amrfinder", "-V"),
                 organism or "", database or "", *extra_args]),
             ".tsv", produce, what=label)
-        if stored != out:
-            shutil.copyfile(stored, out)
+        shutil.copyfile(stored, out)
 
     return [_element(row) for row in read_rows(out)]
 

@@ -9,13 +9,11 @@ inconclusive when the assembly cannot carry it.
 
 from __future__ import annotations
 
-import gzip
-import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-log = logging.getLogger(__name__)
+from inspector_clusteau import fasta
 
 #: Below this contig N50 an assembly is treated as fragmented, and so
 #: unable to support an argument from absence.
@@ -89,19 +87,8 @@ def _n50(lengths: list[int]) -> int:
 
 def from_fasta(accession: str, path: Path) -> Quality:
     """Contig count, N50 and total length, read straight from the FASTA."""
-    lengths: list[int] = []
-    current = 0
-    opener = gzip.open if path.suffix == ".gz" else open
-    with opener(path, "rt") as handle:  # type: ignore[operator]
-        for line in handle:
-            if line.startswith(">"):
-                if current:
-                    lengths.append(current)
-                current = 0
-            else:
-                current += len(line.strip())
-    if current:
-        lengths.append(current)
+    lengths = [len(sequence) for _, sequence in fasta.records(path)
+               if sequence]
     return Quality(accession=accession, contigs=len(lengths),
                    n50=_n50(lengths), length=sum(lengths))
 
