@@ -2,8 +2,6 @@
 
 <img src="docs/logo.webp" width="170" align="right">
 
-[![CI](https://github.com/maguire-lab/inspector-clusteau/actions/workflows/ci.yml/badge.svg)](https://github.com/maguire-lab/inspector-clusteau/actions/workflows/ci.yml)
-
 Find the closest N (default 10) relatives of a query genome (or genomes) in **NCBI Pathogen
 Detection** (default), **AllTheBacteria**, **your own assemblies**, or any
 combination of the three, then summarise how they relate to one another, where and when they were collected (if available), and how their resistomes compare (optionally including contig-linkage and mobile genetic element-context comparison of the AMR genes, with `--mge`).
